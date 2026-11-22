@@ -1,0 +1,73 @@
+<!-- Logo reveal: la cápsula se abre, suelta gránulos, se cierra y se convierte en el logo. -->
+<div id="intro" aria-hidden="true">
+  <div class="in-stage">
+    <div class="in-cap">
+      <svg viewBox="0 0 64 28" class="in-svg">
+        <defs>
+          <linearGradient id="inW" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset=".55" stop-color="#E9E6E0"/><stop offset="1" stop-color="#BDB8AF"/></linearGradient>
+          <linearGradient id="inB" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3C5AA8"/><stop offset=".5" stop-color="#1F3A7A"/><stop offset="1" stop-color="#132654"/></linearGradient>
+        </defs>
+        <g class="in-l"><path d="M32 2H15A12 12 0 0 0 15 26h17z" fill="url(#inW)"/><path d="M8 8.5c3-3 9-3.6 14-3.6" stroke="#fff" stroke-width="2" stroke-linecap="round" fill="none" opacity=".9"/></g>
+        <g class="in-r"><path d="M31 2h18a12 12 0 0 1 0 24H31z" fill="url(#inB)"/><path d="M36 6.5c5-.6 10-.2 13 2" stroke="#8EA6E6" stroke-width="2" stroke-linecap="round" fill="none" opacity=".75"/></g>
+      </svg>
+      <div class="in-grains"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    </div>
+    <div class="in-word"><span class="w1">Proc</span><span class="w2">aps</span><small>Tienda de colaboradores</small></div>
+  </div>
+  <div class="in-shadow"></div>
+  <button type="button" class="in-skip" id="inSkip">Saltar</button>
+</div>
+<style>
+#intro{position:fixed;inset:0;z-index:9999;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 40%,#F7F4EE 0%,#ECE6DC 70%,#E2DACD 100%);transition:opacity .6s ease,visibility .6s}
+#intro.out{opacity:0;visibility:hidden}
+#intro .in-stage{position:relative;width:330px;height:150px;transform:scale(var(--isc,1))}
+#intro .in-cap{position:absolute;left:0;top:50%;width:70px;height:31px;margin-top:-15px;transform-origin:50% 50%;
+  animation:inCap 4.6s cubic-bezier(.65,0,.35,1) both}
+#intro .in-svg{width:100%;height:100%;overflow:visible;filter:drop-shadow(0 5px 6px rgba(19,38,84,.25))}
+#intro .in-l,#intro .in-r{transform-box:fill-box;animation:inL 4.6s cubic-bezier(.5,0,.3,1) both}
+#intro .in-l{transform-origin:100% 50%}
+#intro .in-r{transform-origin:0% 50%;animation-name:inR}
+#intro .in-grains{position:absolute;left:50%;top:50%}
+#intro .in-grains i{position:absolute;width:3px;height:3px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#fff,#CFC8BC);opacity:0;animation:inG 4.6s cubic-bezier(.4,0,.8,.5) both}
+#intro .in-grains i:nth-child(1){--x:-4px;--d:.00s}#intro .in-grains i:nth-child(2){--x:3px;--d:.06s}#intro .in-grains i:nth-child(3){--x:-1px;--d:.12s}
+#intro .in-grains i:nth-child(4){--x:6px;--d:.17s}#intro .in-grains i:nth-child(5){--x:-7px;--d:.22s}#intro .in-grains i:nth-child(6){--x:1px;--d:.28s}
+#intro .in-grains i:nth-child(7){--x:-3px;--d:.33s}#intro .in-grains i:nth-child(8){--x:8px;--d:.38s}#intro .in-grains i:nth-child(9){--x:-9px;--d:.44s}
+#intro .in-grains i{animation-delay:var(--d)}
+#intro .in-word{position:absolute;left:84px;top:50%;transform:translateY(-58%);white-space:nowrap;clip-path:inset(0 100% 0 0);animation:inWord 4.6s cubic-bezier(.65,0,.35,1) both}
+#intro .in-word span{font:700 64px/1 Georgia,"Times New Roman",serif;letter-spacing:-1.5px}
+#intro .w1{color:#1F3A7A}
+#intro .w2{color:#C2412D;font-style:italic}
+#intro .in-word small{position:absolute;left:6px;top:100%;margin-top:6px;font:800 11px/1 "Nunito Sans",system-ui,sans-serif;letter-spacing:.32em;text-transform:uppercase;color:#1F3A7A;opacity:0;animation:inSub 4.6s ease both}
+#intro .in-shadow{position:absolute;left:50%;top:calc(50% + 70px);width:220px;height:12px;margin-left:-110px;border-radius:50%;background:radial-gradient(rgba(19,38,84,.22),transparent 70%);animation:inSh 4.6s ease both}
+#intro .in-skip{position:absolute;right:22px;bottom:20px;font:800 12px/1 "Nunito Sans",system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#1F3A7A;background:rgba(255,255,255,.6);border:1px solid rgba(31,58,122,.2);border-radius:999px;padding:10px 16px;cursor:pointer}
+/* cápsula: grande en el centro, flota, se va a la izquierda y se encoge hasta ser el icono del logo */
+@keyframes inCap{
+  0%{transform:translateX(130px) translateY(14px) scale(3.1);opacity:0}
+  10%{transform:translateX(130px) translateY(0) scale(3.1);opacity:1}
+  50%{transform:translateX(130px) translateY(-4px) scale(3.1)}
+  58%{transform:translateX(130px) translateY(0) scale(3.1)}
+  76%,100%{transform:translateX(0) translateY(0) scale(1)}}
+@keyframes inL{0%,14%{transform:none}24%,38%{transform:translate(-3px,-2px) rotate(-24deg)}46%,100%{transform:none}}
+@keyframes inR{0%,14%{transform:none}24%,38%{transform:translate(3px,-2px) rotate(24deg)}46%,100%{transform:none}}
+@keyframes inG{0%,19%{opacity:0;transform:translate(0,0)}22%{opacity:1;transform:translate(calc(var(--x)*.3),2px)}
+  33%{opacity:1;transform:translate(var(--x),22px)}36%{transform:translate(calc(var(--x)*1.2),19px)}40%{transform:translate(calc(var(--x)*1.4),22px)}
+  46%{opacity:1}52%,100%{opacity:0;transform:translate(calc(var(--x)*1.4),22px)}}
+@keyframes inWord{0%,62%{clip-path:inset(0 100% 0 0)}84%,100%{clip-path:inset(-20% -80% -80% 0)}}
+@keyframes inSub{0%,80%{opacity:0;transform:translateY(4px)}92%,100%{opacity:1;transform:none}}
+@keyframes inSh{0%{opacity:0}10%,58%{opacity:1;transform:scaleX(1)}76%,100%{opacity:0;transform:scaleX(.3) translateX(-300px)}}
+@media (max-width:560px){#intro{--isc:.66}}
+</style>
+<script>
+(function(){
+  var el = document.getElementById("intro"); if (!el) return;
+  var done = false, seen = false;
+  try { seen = sessionStorage.getItem("procapsIntro") === "1"; } catch (_) {}
+  var reduce = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function end(){ if (done) return; done = true; el.classList.add("out"); try { sessionStorage.setItem("procapsIntro", "1"); } catch (_) {} setTimeout(function(){ el.remove(); }, 700); }
+  if (seen || reduce || /[?&]sinintro/.test(location.search)) { el.remove(); return; }
+  document.getElementById("inSkip").onclick = end;
+  el.addEventListener("click", end);
+  addEventListener("keydown", function(e){ if (e.key === "Escape") end(); });
+  setTimeout(end, 5300);
+})();
+</script>

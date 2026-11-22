@@ -63,7 +63,7 @@ print("replaceState reemplazados:", n)
 
 # --- tienda: encabezado, vista de inicio y paleta nueva ---
 hs = html.index('<header class="top">'); he = html.index('</header>', hs) + len('</header>')
-html = html[:hs] + open(f"{H}/src/tienda_header.html", encoding="utf-8").read() + '\n<main class="home-view" id="homeView" aria-label="Tienda"></main>' + html[he:]
+html = html[:hs] + open(f"{H}/src/intro.html", encoding="utf-8").read() + open(f"{H}/src/tienda_header.html", encoding="utf-8").read() + '\n<main class="home-view" id="homeView" aria-label="Tienda"></main>' + html[he:]
 rep('<body>', '<body class="home">')
 rep('family=DM+Serif+Display&', 'family=DM+Serif+Display&family=Nunito+Sans:opsz,wght@6..12,500;6..12,600;6..12,700;6..12,800&family=Poppins:wght@600;700;800&')
 rep('<title>Estantería Procaps</title>', '<title>Procaps · Tienda de colaboradores</title>')
@@ -87,7 +87,7 @@ rep('function setNav(id){ $("#navProd").setAttribute("aria-current", String(!id 
 css = open(f"{H}/src/proby.css", encoding="utf-8").read()
 markup = open(f"{H}/src/proby.html", encoding="utf-8").read()
 js = open(f"{H}/src/proby.js", encoding="utf-8").read()
-rep("</style>\n</head>", css + open(f"{H}/src/tienda.css", encoding="utf-8").read() + open(f"{H}/src/fresh.css", encoding="utf-8").read() + "</style>\n</head>")
+rep("</style>\n</head>", css + open(f"{H}/src/tienda.css", encoding="utf-8").read() + open(f"{H}/src/fresh.css", encoding="utf-8").read() + open(f"{H}/src/landing.css", encoding="utf-8").read() + "</style>\n</head>")
 rep('<div class="loading" id="loading">', markup + '\n<div class="loading" id="loading">')
 rep("<script>\n(() => {", '<script src="proby_imagenes.js"></script>\n<script>\n(() => {')
 rep("</script>\n</body>",
