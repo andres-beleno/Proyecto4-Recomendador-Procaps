@@ -1,0 +1,1386 @@
+---
+title: "Proyecto 4 — Sistema de Recomendación para un Marketplace Farmacéutico (Procaps / Diabetrics)"
+subtitle: "Bloque 1: Reproducción del tutorial base, adaptación a feedback implícito y evaluación temporal con inferencia estadística"
+author: "Andrés Felipe Beleño Mejía, Mauricio Serrano y Carlos Cadena — Estadística Industrial 2026-II, Universidad del Magdalena"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 8.5, fig.height = 4.5, fig.align = "center", dpi = 110
+)
+options(scipen = 999, digits = 6, width = 110)
+
+suppressPackageStartupMessages({
+  library(tidyverse)   # dplyr, tidyr, readr, ggplot2, purrr, stringr, tibble
+  library(Matrix)      # álgebra de matrices dispersas (dgCMatrix)
+  library(lsa)         # lsa::cosine() como oráculo de validación numérica
+  library(cluster)     # daisy() — disimilitud de Gower
+  library(jsonlite)    # exportación del prototipo
+  library(e1071)       # kurtosis(), skewness()
+  library(knitr)
+  library(kableExtra)
+})
+
+# ---------------------------------------------------------------------------
+# Semilla global: TODA aleatoriedad (muestras, bootstrap, categorías sintéticas
+# del tutorial) desciende de esta semilla -> reproducibilidad exacta.
+# ---------------------------------------------------------------------------
+SEED <- 20261115
+set.seed(SEED)
+
+# Rutas (relativas al .Rmd)
+DATA_DIR <- "data"
+BX_ZIP   <- "archive.zip"                     # Book-Crossing (Kaggle) tal como lo usa el tutorial
+BX_DIR   <- file.path(DATA_DIR, "bookcrossing")
+PRO_PATH <- file.path(DATA_DIR, "pro2.csv")
+CAB_PATH <- file.path(DATA_DIR, "cab.csv")
+
+# Utilidades de presentación -------------------------------------------------
+tabla <- function(df, caption = NULL, digits = 4, ...) {
+  kable(df, caption = caption, digits = digits, format.args = list(big.mark = ".", decimal.mark = ","), ...) %>%
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE, font_size = 12)
+}
+fmt <- function(x, d = 3) formatC(x, digits = d, format = "f", big.mark = ".", decimal.mark = ",")
+fmt_int <- function(x) formatC(x, format = "d", big.mark = ".", decimal.mark = ",")
+
+# Estadísticos auxiliares ---------------------------------------------------
+# Coeficiente de Gini de un vector no negativo (fórmula de Lorenz discreta)
+gini <- function(x) {
+  x <- sort(as.numeric(x[!is.na(x)])); n <- length(x)
+  if (n == 0 || sum(x) == 0) return(NA_real_)
+  2 * sum(x * seq_len(n)) / (n * sum(x)) - (n + 1) / n
+}
+```
+
+# Alcance, supuestos y mapa del documento {-}
+
+Este documento desarrolla íntegramente el **Bloque 1** del Proyecto 4. Reproduce y audita el tutorial *«Cómo programar un sistema de recomendación en R»* de Ander Fernández (`recbooks.Rmd`, Fase 1), y lo adapta a las **facturas de la tienda de colaboradores de Procaps/Diabetrics** (2013–2022), donde el *feedback* es **implícito**: no hay calificaciones, sólo cantidades compradas. El documento está organizado en siete fases más una bonificación (recomendador híbrido) y la exportación de datos para el prototipo web.
+
+**Convenciones matemáticas.** $U$ es el conjunto de compradores (`colaborador`), $I$ el de productos (`Material`), $R \in \mathbb{R}_{\ge 0}^{|U|\times|I|}$ la matriz usuario–ítem, $r_{u,i}$ su celda, $I_u = \{i : r_{u,i} > 0\}$ el historial del usuario $u$ y $\hat I_u(K)$ la lista de las $K$ recomendaciones. Una celda $r_{u,i}=0$ significa *ausencia de interacción observada*, nunca «valor faltante» ni «preferencia negativa» (Hu, Koren & Volinsky, 2008).
+
+**Nota sobre los datos de Book-Crossing.** La Fase 1 usa la versión de Kaggle con tres archivos separados por `;` en `data/bookcrossing/` (`Books.csv`: 271.379 filas; `Ratings.csv`: 1.149.780; `Users.csv`: 278.858). Si en su lugar sólo existe `archive.zip`, se descomprime en esa carpeta. Si faltan archivos, la Fase 1 define y documenta las funciones pero omite su ejecución (`bx_ok == FALSE`) sin romper la compilación del resto del documento.
+
+---
+
+# Fase 1 — Auditoría y reproducción del tutorial base (Book-Crossing, versión Kaggle)
+
+## Lectura adaptada a la versión de Kaggle
+
+El tutorial original descarga Book-Crossing desde la Universidad de Friburgo (`BX-Books.csv`, `BX-Book-Ratings.csv`, `BX-Users.csv`, separador `;`, Latin-1). La versión de Kaggle renombra los archivos a `Books.csv`, `Ratings.csv`, `Users.csv` y, según la variante, las columnas pueden venir como `Book-Title`, `Book-Author`, `Year-Of-Publication`, `User-ID`, `Book-Rating` (que `read.csv` convierte a `Book.Title`, `User.ID`, …) o ya abreviadas (`Title`, `Author`, `Year`, `Rating`). El `recbooks.Rmd` adjunto asume la variante abreviada y el orden alfabético `files[1]=Books`, `files[2]=Ratings`, `files[3]=Users`. Para que la lectura sea robusta ante ambas variantes:
+
+1. Se detecta el separador (`;` o `,`) inspeccionando la cabecera.
+2. Se fuerza la codificación Latin-1 y todas las columnas como texto (el ISBN tiene ceros a la izquierda y letras `X`).
+3. Se **normalizan los nombres** a los que usa el código del tutorial: `ISBN, Title, Author, Year, Publisher`, `User.ID, Rating`, `User.ID, Location, Age`.
+
+```{r bx-lectura}
+bx_files <- c(books = "Books.csv", ratings = "Ratings.csv", users = "Users.csv")
+bx_paths <- setNames(file.path(BX_DIR, bx_files), names(bx_files))
+if (!all(file.exists(bx_paths)) && file.exists(BX_ZIP)) {
+  tryCatch(unzip(BX_ZIP, exdir = BX_DIR), error = function(e) NULL, warning = function(w) NULL)
+}
+bx_ok <- all(file.exists(bx_paths))
+cat("Book-Crossing disponible y completo:", bx_ok, "\n")
+
+# --- Lector robusto -----------------------------------------------------------
+# El tutorial original (BX-*.csv de Friburgo) estaba en Latin-1; la versión de Kaggle usada aquí está en UTF-8.
+# Se detecta la codificación verificando si las primeras 20.000 líneas son UTF-8 válido.
+detectar_encoding <- function(path) {
+  l <- readLines(path, n = 20000, warn = FALSE, encoding = "bytes")
+  if (all(validUTF8(l))) "UTF-8" else "latin1"
+}
+detectar_sep <- function(path) {
+  l1 <- readLines(path, n = 1, warn = FALSE)
+  if (str_count(l1, ";") >= str_count(l1, ",")) ";" else ","
+}
+leer_bx <- function(path) {
+  enc <- detectar_encoding(path)
+  df <- read_delim(path, delim = detectar_sep(path), quote = "\"",
+                   locale = locale(encoding = enc), col_types = cols(.default = col_character()),
+                   progress = FALSE, show_col_types = FALSE, escape_double = TRUE, trim_ws = TRUE)
+  stopifnot(nrow(problems(df)) == 0)          # los títulos con ';' vienen entrecomillados: 0 filas mal parseadas
+  attr(df, "encoding") <- enc
+  df
+}
+# Reparación de doble codificación ("mojibake"): texto UTF-8 que en origen fue re-codificado como si fuera Latin-1
+# (p. ej. "CantilÃ¨nes" -> "Cantilènes"). Se aplica sólo donde la reparación produce UTF-8 válido.
+reparar_mojibake <- function(x) {
+  y <- iconv(x, "UTF-8", "latin1"); Encoding(y) <- "UTF-8"
+  ok <- !is.na(x) & !is.na(y) & validUTF8(y) & str_detect(x, "\u00c3|\u00c2")
+  x[ok] <- y[ok]
+  attr(x, "n_reparados") <- sum(ok)
+  x
+}
+# Normaliza nombres de ambas variantes de Kaggle a los que espera el tutorial
+std_bx_names <- function(df) {
+  nm <- make.names(names(df))
+  nm <- dplyr::recode(nm,
+    "Book.Title" = "Title", "Book.Author" = "Author", "Year.Of.Publication" = "Year",
+    "Book.Rating" = "Rating", "User.ID" = "User.ID")
+  names(df) <- nm
+  df %>% select(-starts_with("Image.URL"))
+}
+```
+
+```{r bx-carga, eval = bx_ok}
+books   <- leer_bx(bx_paths["books"])   %>% std_bx_names()
+enc_bx  <- attr(books, "encoding")
+ratings <- leer_bx(bx_paths["ratings"]) %>% std_bx_names() %>% mutate(Rating = as.integer(Rating))
+users   <- leer_bx(bx_paths["users"])   %>% std_bx_names()
+glimpse(books); glimpse(ratings); glimpse(users)
+
+# --- Auditoría de la versión de Kaggle frente a la del tutorial ---------------
+n_moji_title  <- sum(str_detect(books$Title,  "\u00c3|\u00c2"), na.rm = TRUE)
+n_moji_author <- sum(str_detect(books$Author, "\u00c3|\u00c2"), na.rm = TRUE)
+books$Title  <- reparar_mojibake(books$Title);  rep_t <- attr(books$Title, "n_reparados")
+books$Author <- reparar_mojibake(books$Author); rep_a <- attr(books$Author, "n_reparados")
+books$Publisher <- reparar_mojibake(books$Publisher)
+aud_bx <- tibble(
+  chequeo = c("Filas Books / Ratings / Users", "Codificación detectada", "Columnas de Users",
+              "ISBN duplicados en Books", "Ratings cuyo ISBN no está en Books", "Ratings cuyo usuario no está en Users",
+              "Ratings = 0 (interacción sin calificación explícita)", "Títulos / autores con doble codificación",
+              "Títulos / autores reparados"),
+  valor = c(paste(fmt_int(nrow(books)), fmt_int(nrow(ratings)), fmt_int(nrow(users)), sep = " / "),
+            enc_bx, paste(names(users), collapse = ", "),
+            fmt_int(sum(duplicated(books$ISBN))),
+            sprintf("%s (%.1f%%)", fmt_int(sum(!ratings$ISBN %in% books$ISBN)), 100 * mean(!ratings$ISBN %in% books$ISBN)),
+            fmt_int(sum(!ratings$User.ID %in% users$User.ID)),
+            sprintf("%s (%.1f%%)", fmt_int(sum(ratings$Rating == 0)), 100 * mean(ratings$Rating == 0)),
+            paste(fmt_int(n_moji_title), fmt_int(n_moji_author), sep = " / "),
+            paste(fmt_int(rep_t), fmt_int(rep_a), sep = " / ")))
+tabla(aud_bx, "Auditoría de Book-Crossing (Kaggle) antes de reproducir el tutorial")
+pct_isbn_huerf <- 100 * mean(!ratings$ISBN %in% books$ISBN)   # se guarda antes de filtrar, para el texto de síntesis
+books <- distinct(books, ISBN, .keep_all = TRUE)
+
+# Categorías sintéticas (el tutorial las inventa al azar: NO son información real)
+set.seed(1234)
+categories <- c("Action and Adventure", "Classic", "Detective and Mystery", "Fantasy")
+books$category <- factor(sample(categories, nrow(books), replace = TRUE, prob = c(0.25, 0.3, 0.25, 0.20)))
+
+# Prefijos de ID (evita que un ISBN numérico sea interpretado como número)
+books$ISBN     <- paste0("Isbn.", books$ISBN)
+users$User.ID  <- paste0("User.", users$User.ID)
+ratings$ISBN   <- paste0("Isbn.", ratings$ISBN)
+ratings$User.ID <- paste0("User.", ratings$User.ID)
+
+# Distribución de calificaciones (0 = "sin calificación explícita" en Book-Crossing)
+ratings %>% count(Rating) %>% ggplot(aes(Rating, n)) + geom_col() + theme_minimal() + scale_x_continuous(breaks = 0:10) +
+  labs(title = "Book-Crossing: 0 = interacción implícita sin calificación")
+
+# El tutorial elimina los ceros y los usuarios con <= 4 calificaciones
+ratings <- ratings[ratings$Rating != 0, ]
+ratings_sum <- ratings %>% count(User.ID)
+summary(ratings_sum$n)
+user_index <- ratings_sum$User.ID[ratings_sum$n > 4]
+users   <- users[users$User.ID %in% user_index, ]
+ratings <- ratings[ratings$User.ID %in% user_index, ]
+books   <- books[books$ISBN %in% ratings$ISBN, ]
+```
+
+## Auditoría línea por línea de las funciones del tutorial
+
+A continuación se reproducen **textualmente** las cuatro piezas algorítmicas del tutorial (se renombran con el sufijo `_bx` para no colisionar con las versiones farmacéuticas de las Fases 5–6) y se documentan sus supuestos matemáticos, sus errores y sus límites de escalabilidad.
+
+### `daisy(metric = "gower")`: recomendador basado en contenido
+
+La disimilitud de Gower (Gower, 1971) entre dos ítems $i, j$ descritos por $p$ atributos mixtos, con pesos $w_k$, es
+
+$$
+d_G(i,j) \;=\; \frac{\sum_{k=1}^{p} w_k\, \delta_{ijk}\, d_{ijk}}{\sum_{k=1}^{p} w_k\, \delta_{ijk}}, \qquad
+d_{ijk} = \begin{cases} \mathbb{I}(x_{ik} \neq x_{jk}) & \text{(nominal)} \\[2pt] \dfrac{|x_{ik}-x_{jk}|}{\text{rango}_k} & \text{(numérico)} \end{cases}
+$$
+
+donde $\delta_{ijk}=1$ si ambos valores están observados. Con tres atributos nominales y pesos $(2, 0.5, 1)$ (autor, editorial, categoría), $d_G$ sólo puede tomar los valores $\{0, 1/7, 2/7, \dots, 1\}$: por eso la matriz del tutorial «tiene sobre todo ceros y unos». **Supuesto:** todos los atributos son nominales y los pesos son una heurística editorial no calibrada. **Escalabilidad:** `daisy` devuelve un objeto `dist` de $\binom{N}{2}$ entradas; para $N = 115.246$ libros son $6{,}6\times10^{9}$ dobles ($\approx 53$ GB), y `as.matrix` requeriría $N^2$: por eso el tutorial se restringe a 10.000 libros. En el marketplace, $|I| = 732$, de modo que $732^2$ dobles ($\approx 4$ MB) caben holgadamente en memoria.
+
+```{r bx-gower, eval = bx_ok}
+book_feature <- books[1:10000, c("Author", "Publisher", "category")] %>% mutate(across(everything(), as.factor))
+dissimilarity <- daisy(book_feature, metric = "gower", weights = c(2, 0.5, 1)) %>% as.matrix()
+dimnames(dissimilarity) <- list(books$ISBN[1:10000], books$ISBN[1:10000])
+dissimilarity[15:20, 15:20]
+```
+
+### `recomendar()`: puntuación ponderada por contenido — reproducción y **error detectado**
+
+```{r bx-recomendar-original}
+# ---- Versión ORIGINAL del tutorial (reproducida textualmente, sólo renombrada) ----
+recomendar_bx <- function(selected_books, dissimilarity_matrix, books, n_recommendations = 5) {
+  selected_book_indexes <- which(colnames(dissimilarity_matrix) %in% selected_books$ISBN)
+  results <- data.frame(dissimilarity_matrix[, selected_book_indexes],
+                        recommended_book = row.names(dissimilarity_matrix), stringsAsFactors = FALSE)
+  recomendaciones <- results %>%
+    pivot_longer(cols = c(-"recommended_book"), names_to = "readed_book", values_to = "dissimilarity") %>%
+    left_join(selected_books, by = c("recommended_book" = "ISBN")) %>%   # <-- (!) une por el libro RECOMENDADO
+    arrange(desc(dissimilarity)) %>%
+    filter(recommended_book != readed_book) %>%
+    filter(!is.na(Rating)) %>%                                             # <-- (!) sólo sobreviven libros YA leídos
+    mutate(similarity = 1 - dissimilarity, weighted_score = similarity * Rating) %>%
+    arrange(desc(weighted_score)) %>% filter(weighted_score > 0) %>%
+    group_by(recommended_book) %>% slice(1) %>%
+    top_n(n_recommendations, weighted_score) %>%
+    left_join(books, by = c("recommended_book" = "ISBN"))
+  return(recomendaciones)
+}
+```
+
+**Lectura línea a línea.** (1) `selected_book_indexes` localiza las columnas de los libros leídos; (2) `results` extrae la submatriz $D[\cdot, I_u]$ (todos los libros × libros leídos); (3) `pivot_longer` la convierte a formato largo $(i, j, d_{ij})$; (4) el `left_join` debería adjuntar la calificación $r_{u,j}$ del libro **leído** $j$ para calcular $\text{score}(i) = \max_j (1-d_{ij})\, r_{u,j}$; sin embargo, une por `recommended_book`, de modo que `Rating` sólo es no nulo cuando el libro *recomendado* pertenece a $I_u$. Combinado con `filter(!is.na(Rating))`, la función **sólo puede recomendar libros que el usuario ya leyó**, contradiciendo su propósito. Además, `data.frame()` pasa los nombres de columna por `make.names` (aquí inocuo porque el prefijo `Isbn.` ya los hace sintácticamente válidos, pero frágil si se omite el prefijo: un ISBN numérico se convertiría en `X0446...` y la igualdad `recommended_book != readed_book` dejaría de funcionar). La versión corregida es:
+
+```{r bx-recomendar-v2}
+# ---- Versión CORREGIDA (mismo modelo: score_i = max_j (1 - d_ij) * r_uj, i no leído) ----
+recomendar_v2 <- function(selected_books, dissimilarity_matrix, books, n_recommendations = 5) {
+  leidos <- intersect(selected_books$ISBN, colnames(dissimilarity_matrix))
+  stopifnot(length(leidos) > 0)
+  D <- dissimilarity_matrix[, leidos, drop = FALSE]
+  tibble(recommended_book = rownames(D)) %>%
+    bind_cols(as_tibble(D, .name_repair = "minimal")) %>%
+    pivot_longer(-recommended_book, names_to = "readed_book", values_to = "dissimilarity") %>%
+    inner_join(selected_books, by = c("readed_book" = "ISBN")) %>%       # calificación del libro LEÍDO
+    filter(!recommended_book %in% leidos) %>%                             # excluye el historial
+    mutate(similarity = 1 - dissimilarity, weighted_score = similarity * Rating) %>%
+    filter(weighted_score > 0) %>%
+    group_by(recommended_book) %>% slice_max(weighted_score, n = 1, with_ties = FALSE) %>% ungroup() %>%
+    slice_max(weighted_score, n = n_recommendations, with_ties = FALSE) %>%
+    left_join(books, by = c("recommended_book" = "ISBN"))
+}
+```
+
+```{r bx-recomendar-run, eval = bx_ok}
+user_id <- "User.1167"
+user_books <- ratings %>% filter(User.ID == user_id & ISBN %in% books$ISBN[1:10000]) %>% arrange(desc(Rating))
+selected_books <- user_books[, c("ISBN", "Rating")]
+rec_orig <- recomendar_bx(selected_books, dissimilarity, books)   # original
+cat("Original: filas devueltas =", nrow(rec_orig), "| de ellas ya leídas por el usuario =",
+    sum(rec_orig$recommended_book %in% selected_books$ISBN), "\n")
+rec_orig %>% select(recommended_book, readed_book, similarity, weighted_score, Title)
+rec_v2 <- recomendar_v2(selected_books, dissimilarity, books)     # corregida
+stopifnot(!any(rec_v2$recommended_book %in% selected_books$ISBN))
+rec_v2 %>% select(recommended_book, readed_book, similarity, Rating, weighted_score, Title, Author)
+rm(dissimilarity); invisible(gc())
+```
+
+### `cos_similarity()`: similitud de coseno con `NA`
+
+```{r bx-cos}
+# ---- Versión ORIGINAL del tutorial ----
+cos_similarity <- function(A, B) {
+  num <- sum(A * B, na.rm = TRUE)
+  den <- sqrt(sum(A^2, na.rm = TRUE)) * sqrt(sum(B^2, na.rm = TRUE))
+  num / den
+}
+```
+
+Formalmente $\cos(\mathbf a,\mathbf b) = \dfrac{\langle \mathbf a, \mathbf b\rangle}{\|\mathbf a\|_2\,\|\mathbf b\|_2}$. Con `na.rm = TRUE`, un `NA` en cualquiera de los dos vectores aporta $0$ al producto punto y $0$ a la norma del vector donde aparece: **numéricamente, esto equivale a sustituir `NA` por 0** (lo demostramos con $|\Delta|<10^{-12}$ en la Fase 4). El problema no es numérico sino **semántico y de escalabilidad**: (i) el tutorial declara que `NA` significa «dato faltante» y, bajo ese supuesto, lo coherente sería un coseno *pairwise-complete* (normas calculadas sólo sobre usuarios co-observados, como `cor(use = "pairwise.complete.obs")`), que *sí* produce valores distintos e infla la similitud entre ítems con pocos usuarios en común; (ii) construir la matriz densa con `pivot_wider` requiere $|U|\times|I|$ celdas — para Book-Crossing, $\approx 10^5 \times 10^5$ — lo que es inviable; con `Matrix` dispersa sólo se almacenan los $\text{nnz}(R)$ no nulos. En datos implícitos el valor $0$ es la codificación **correcta** de «no observado» (Hu et al., 2008), así que la adaptación farmacéutica usa ceros explícitos en una `dgCMatrix` y nunca `NA`.
+
+### `item_recommendation()`: filtrado colaborativo ítem–ítem — **error de indexación**
+
+```{r bx-item}
+# ---- Versión ORIGINAL del tutorial ----
+item_recommendation_bx <- function(book_id, rating_matrix, n_recommendations = 5) {
+  user_index <- which(rownames(rating_matrix) == book_id)                 # <-- (!) busca un ISBN entre USUARIOS
+  similarity <- apply(rating_matrix, 2, FUN = function(y) cos_similarity(rating_matrix[user_index, ], y))
+  tibble(ISBN = names(similarity), similarity = similarity) %>%
+    filter(ISBN != book_id) %>% top_n(n_recommendations, similarity) %>% arrange(desc(similarity))
+}
+# ---- Versión CORREGIDA: la similitud ítem-ítem compara COLUMNAS de la matriz usuario-ítem ----
+item_recommendation_bx_v2 <- function(book_id, rating_matrix, n_recommendations = 5) {
+  stopifnot(book_id %in% colnames(rating_matrix))
+  a <- rating_matrix[, book_id]
+  similarity <- apply(rating_matrix, 2, FUN = function(y) cos_similarity(a, y))
+  tibble(ISBN = names(similarity), similarity = similarity) %>%
+    filter(ISBN != book_id, !is.na(similarity)) %>%
+    slice_max(similarity, n = n_recommendations, with_ties = FALSE)
+}
+```
+
+En la matriz `user_item` las **filas son usuarios** y las **columnas libros**; `which(rownames(...) == book_id)` devuelve `integer(0)`, `rating_matrix[integer(0), ]` es una matriz vacía, todas las similitudes resultan `NaN` ($0/0$) y `top_n()` devuelve una **tabla vacía**, como se verifica abajo con los datos reales. Adicionalmente, `ratings %>% top_n(10000)` sin argumento `wt` toma la **última columna** (`Rating`) y, por los empates, devuelve *todas* las filas con calificación 10 (decenas de miles), no 10.000 filas: el tamaño de la matriz no es el que el texto sugiere. El coste es $O(|U|\cdot|I|)$ por consulta (un `apply` sobre todas las columnas) y $O(|U|\cdot|I|^2)$ para la matriz completa, frente a $O(\text{nnz}(R)\cdot \bar d)$ con álgebra dispersa (Fase 4).
+
+### `user_recommendation()`: filtrado colaborativo usuario–usuario
+
+```{r bx-user}
+# ---- Versión ORIGINAL del tutorial (renombrada) ----
+user_recommendation_bx <- function(user_id, user_item_matrix, ratings_matrix, n_recommendations = 5,
+                                   threshold = 1, nearest_neighbors = 10) {
+  user_index <- which(rownames(user_item_matrix) == user_id)
+  similarity <- apply(user_item_matrix, 1, FUN = function(y) cos_similarity(user_item_matrix[user_index, ], y))
+  similar_users <- tibble(User.ID = names(similarity), similarity = similarity) %>%
+    filter(User.ID != user_id) %>% arrange(desc(similarity)) %>% top_n(nearest_neighbors, similarity)
+  readed_books_user <- ratings_matrix$ISBN[ratings_matrix$User.ID == user_id]
+  ratings_matrix %>%
+    filter(User.ID %in% similar_users$User.ID & !(ISBN %in% readed_books_user)) %>%
+    group_by(ISBN) %>% summarise(count = n(), Rating = mean(Rating)) %>%
+    filter(count > threshold) %>% arrange(desc(Rating), desc(count)) %>% head(n_recommendations)
+}
+```
+
+**Supuestos y limitaciones.** (1) Los $k$ vecinos se eligen por coseno sobre calificaciones **sin centrar** (no se corrige el sesgo de usuario; Herlocker et al., 1999, recomiendan centrar por la media del usuario en feedback explícito). (2) La predicción es la **media simple** de las calificaciones de los vecinos, sin ponderar por similitud, lo que da el mismo peso al vecino más cercano y al décimo. (3) `count > threshold` exige **más de** `threshold` vecinos (soporte estricto), no «al menos». (4) `top_n` con empates puede devolver más de $k$ vecinos. (5) La exclusión del historial se hace con la tabla larga `ratings`, no con la matriz: funciona, pero no se verifica. La versión farmacéutica (Fase 6) pondera por similitud, hace el soporte $\ge \tau$ y **verifica** $\hat I_u \cap I_u = \emptyset$ con `stopifnot`.
+
+```{r bx-run-cf, eval = bx_ok}
+ratings_top <- ratings %>% top_n(10000)          # tal cual el tutorial: sin wt, ordena por la última columna (Rating)
+user_item <- ratings_top %>% pivot_wider(names_from = ISBN, values_from = Rating) %>% as.data.frame()
+row.names(user_item) <- user_item$User.ID; user_item$User.ID <- NULL; user_item <- as.matrix(user_item)
+invisible(gc())
+# Sparsity calculada con conteos (equivale a mean(is.na(user_item)) sin crear una copia lógica de 1,4 GB)
+nnz_top <- nrow(ratings_top); celdas <- prod(dim(user_item))
+cat(sprintf("Dimensión: %s x %s | memoria: %s | celdas observadas: %s | sparsity (prop. NA): %.6f\n",
+            fmt_int(nrow(user_item)), fmt_int(ncol(user_item)), format(object.size(user_item), units = "GB"),
+            fmt_int(nnz_top), 1 - nnz_top / celdas))
+cat("top_n(10000) conserva", fmt_int(nnz_top), "filas (no 10.000): son todas las calificaciones empatadas en Rating =",
+    max(ratings$Rating), "\n")
+
+# (a) Función ORIGINAL con el ejemplo del tutorial
+res_orig <- tryCatch(item_recommendation_bx("Isbn.0446677451", user_item), error = function(e) e); invisible(gc())
+if (inherits(res_orig, "error")) cat("item_recommendation original -> error:", conditionMessage(res_orig), "\n") else {
+  cat("item_recommendation original -> filas:", nrow(res_orig), "| similitudes no finitas:", sum(!is.finite(res_orig$similarity)), "\n") }
+cat("¿Está el ISBN del ejemplo (Isbn.0446677451) en la matriz?", "Isbn.0446677451" %in% colnames(user_item), "\n")
+
+# (b) Función CORREGIDA: si el ISBN del ejemplo no sobrevive a top_n(), se usa el libro con más calificaciones de la matriz
+book_demo <- if ("Isbn.0446677451" %in% colnames(user_item)) "Isbn.0446677451" else names(which.max(table(ratings_top$ISBN)))
+cat("Libro usado en la versión corregida:", book_demo, "-", books$Title[match(book_demo, books$ISBN)], "\n")
+rec_item_bx <- item_recommendation_bx_v2(book_demo, user_item); invisible(gc())
+rec_item_bx %>% left_join(books %>% select(ISBN, Title, Author), by = "ISBN")
+
+# (c) Usuario-usuario original con el ejemplo del tutorial
+if ("User.99" %in% rownames(user_item)) user_recommendation_bx("User.99", user_item, ratings, n_recommendations = 20) %>%
+  left_join(books %>% select(ISBN, Title), by = "ISBN")
+rm(user_item); invisible(gc())   # libera ~1,3 GB antes de la Fase 2
+```
+
+```{r bx-conclusion, eval = bx_ok, results = 'asis'}
+cat(sprintf(paste0(
+"**Síntesis de la Fase 1 con los datos reales.** ",
+"(i) *¿Qué cambió al pasar del archivo original al de Kaggle?* Los archivos se llaman `Books.csv`, `Ratings.csv` y `Users.csv` ",
+"(no `BX-*.csv`), vienen en %s y no en Latin-1, `Users.csv` no trae `Location` (sólo `User-ID` y `Age`), las columnas de ",
+"libros ya están abreviadas (`Title`, `Author`, `Year`) y %s títulos arrastran doble codificación, de los cuales se repararon %s ",
+"(en el resto la re-codificación destruyó bytes y el texto original es irrecuperable; no afecta los algoritmos, que no usan `Title`). ",
+"El %.1f%% de las calificaciones apunta a ISBN que no existen en `Books.csv`, un defecto del propio dataset que el tutorial no menciona. ",
+"(ii) *`recomendar()`*: con el usuario User.1167 la versión original devolvió %d libros, **todos** ya leídos por él (el error de `left_join` ",
+"descrito arriba); la corregida recomienda libros no leídos del mismo autor/editorial, ponderados por la calificación del libro leído. ",
+"(iii) *`top_n(10000)`* no conserva 10.000 filas sino %s (todas las calificaciones empatadas en 10), de modo que la matriz usuario–ítem ",
+"es en la práctica **binaria** (todo valor observado es 10): el coseno del tutorial se reduce al coeficiente de Ochiai entre conjuntos de lectores. ",
+"Su dispersión es %.4f%% (el tutorial reporta 99,96%%) y ocupa %s en memoria densa: un cálculo $O(|U||I|)$ que en una máquina de 7 GB ",
+"sólo es viable evitando copias de la matriz. ",
+"(iv) *`item_recommendation()`* original devuelve una tabla vacía (busca el ISBN entre los usuarios); además, el libro del ejemplo ",
+"(`0446677451`) ni siquiera sobrevive al filtro `top_n()`. La versión corregida, aplicada a *%s*, encuentra vecinos coherentes ",
+"(novelas de suspenso de autores afines). (v) *`user_recommendation()`* funciona, pero promedia sin ponderar por similitud y exige ",
+"soporte estricto `count > threshold`. Estas lecciones —ceros vs. `NA`, matrices dispersas, exclusión verificada del historial— ",
+"guían la adaptación a Procaps."),
+  enc_bx, fmt_int(n_moji_title), fmt_int(rep_t), pct_isbn_huerf, nrow(rec_orig), fmt_int(nnz_top),
+  100 * (1 - nnz_top / celdas), format(object.size(matrix(0L, 1, 1)) * 0 + celdas * 4, units = "GB", standard = "SI"),
+  books$Title[match(book_demo, books$ISBN)]))
+```
+
+---
+
+# Fase 2 — Ingesta, integración relacional y análisis exploratorio (Procaps)
+
+## Lectura con codificación y separadores correctos
+
+Los archivos están en **Latin-1**, separados por `;`, con el **punto como separador de miles** (`4.300` = 4.300 pesos) y la fecha en `dd/mm/aaaa`. `invoice`, `Material` y `colaborador` se fuerzan a texto para preservar ceros a la izquierda y evitar que códigos SAP se conviertan en dobles.
+
+```{r lectura-procaps}
+loc_es <- locale(encoding = "latin1", grouping_mark = ".")   # read_csv2 fija decimal_mark = ","
+
+# Nota: col_double() NO aplica grouping_mark; col_number() sí ("4.300" -> 4300 con el locale es)
+pro <- read_csv2(PRO_PATH, locale = loc_es, progress = FALSE, show_col_types = FALSE,
+                 col_types = cols(invoice = col_character(), Material = col_character(),
+                                  description = col_character(), `formula medica` = col_character(),
+                                  posicion = col_integer(), cantidad = col_integer(), IVA = col_integer(),
+                                  .default = col_number()))
+cab <- read_csv2(CAB_PATH, locale = loc_es, progress = FALSE, show_col_types = FALSE,
+                 col_types = cols(invoice = col_character(), colaborador = col_character(),
+                                  fecha = col_date(format = "%d/%m/%Y"), `Creado desde` = col_character(),
+                                  `Sociedad facturadora` = col_character(), Cuotas = col_integer()))
+stopifnot(nrow(problems(pro)) == 0, nrow(problems(cab)) == 0)   # ninguna celda mal parseada
+glimpse(pro); glimpse(cab)
+```
+
+## Auditoría de integridad referencial de la unión por `invoice`
+
+Se audita la clave antes y después de unir: (a) unicidad de `invoice` en la cabecera (debe ser clave primaria), (b) **huérfanos** en ambas direcciones con `anti_join`, (c) duplicados a nivel `(invoice, Material)` en el detalle.
+
+```{r auditoria-join}
+aud <- list(
+  filas_detalle            = nrow(pro),
+  facturas_distintas_det   = n_distinct(pro$invoice),
+  filas_cabecera           = nrow(cab),
+  facturas_distintas_cab   = n_distinct(cab$invoice),
+  cab_invoice_duplicados   = sum(duplicated(cab$invoice)),
+  det_sin_cabecera         = nrow(anti_join(distinct(pro, invoice), cab, by = "invoice")),
+  cab_sin_detalle          = nrow(anti_join(cab, distinct(pro, invoice), by = "invoice")),
+  dup_invoice_material     = sum(duplicated(pro[, c("invoice", "Material")])),
+  na_cantidad              = sum(is.na(pro$cantidad)),
+  na_colaborador           = sum(is.na(cab$colaborador)),
+  na_fecha                 = sum(is.na(cab$fecha))
+)
+tabla(enframe(unlist(aud), "chequeo", "valor"), "Auditoría de integridad antes de la unión", digits = 0)
+
+trx_inner <- inner_join(pro, cab, by = "invoice")
+trx_left  <- left_join(pro, cab, by = "invoice")
+stopifnot(nrow(trx_inner) == nrow(pro), nrow(trx_left) == nrow(pro), !anyNA(trx_inner$colaborador))
+cat(sprintf("Filas tras inner_join: %s | tras left_join: %s | detalle original: %s\n",
+            fmt_int(nrow(trx_inner)), fmt_int(nrow(trx_left)), fmt_int(nrow(pro))))
+trx <- trx_inner
+rm(trx_left)
+```
+
+**Justificación del tipo de unión.** `invoice` es clave primaria en `cab` (0 duplicados) y clave foránea en `pro`; **todas** las líneas de detalle tienen cabecera (0 huérfanos), por lo que `inner_join` y `left_join` desde el detalle son *idénticos* (mismo número de filas, sin `NA` inducidos). Existen `r aud$cab_sin_detalle` cabeceras sin líneas de detalle (facturas sin producto, p. ej. anuladas): un `right_join`/`full_join` las conservaría como filas sin `Material`, inútiles para una matriz usuario–ítem. Se elige `inner_join` porque la unidad de análisis es la **línea de producto con comprador y fecha**, y la unión es $1\!:\!N$ (una cabecera, varias líneas) sin multiplicación de filas, como confirma `nrow(trx) == nrow(pro)`. Los `r fmt_int(aud$dup_invoice_material)` pares `(invoice, Material)` repetidos corresponden a un mismo producto en **posiciones distintas** de la misma factura (`posicion` 10, 20, …); no son errores y se consolidan sumando `cantidad` al agregar.
+
+## Catálogo de productos (deduplicación)
+
+Un `Material` puede aparecer con descripciones ligeramente distintas, con dos valores de IVA (cambios tributarios en el periodo) o con `formula medica` variable. El catálogo se consolida por **moda** (descripción e IVA más frecuentes) y `formula medica = SI` si alguna vez lo fue (criterio conservador clínicamente).
+
+```{r catalogo}
+moda <- function(x) names(which.max(table(x)))
+catalog <- trx %>%
+  group_by(Material) %>%
+  summarise(n_descripciones = n_distinct(description), n_iva = n_distinct(IVA),   # (antes de redefinir description)
+            description = moda(description),
+            formula_medica = if_else(any(`formula medica` == "SI"), "SI", "NO"),
+            IVA = as.integer(moda(IVA)),
+            unidades = sum(cantidad), compradores = n_distinct(colaborador), facturas = n_distinct(invoice), .groups = "drop") %>%
+  arrange(desc(unidades)) %>% mutate(rank_popularidad = row_number())
+cat("Materiales con >1 descripción histórica:", sum(catalog$n_descripciones > 1), "| con >1 valor de IVA:", sum(catalog$n_iva > 1), "\n")
+stopifnot(n_distinct(catalog$Material) == nrow(catalog))
+```
+
+## Análisis exploratorio
+
+```{r eda-basico}
+periodo <- range(trx$fecha)
+n_U <- n_distinct(trx$colaborador); n_I <- n_distinct(trx$Material)
+resumen <- tibble(
+  indicador = c("Ventana temporal", "Líneas de factura", "Facturas", "Compradores |U|", "Productos |I|",
+                "Unidades totales", "Mediana líneas por factura"),
+  valor = c(paste(periodo, collapse = " a "), fmt_int(nrow(trx)), fmt_int(n_distinct(trx$invoice)),
+            fmt_int(n_U), fmt_int(n_I), fmt_int(sum(trx$cantidad)),
+            fmt_int(median(count(trx, invoice)$n))))
+tabla(resumen, "Resumen del conjunto transaccional Procaps/Diabetrics")
+stopifnot(n_U == 5888, n_I == 732)
+
+# Volumen anual y participación del canal WEB
+trx %>% mutate(anio = lubridate::year(fecha)) %>%
+  group_by(anio) %>% summarise(lineas = n(), facturas = n_distinct(invoice), compradores = n_distinct(colaborador),
+                               p_web = mean(`Creado desde` == "WEB")) %>%
+  tabla("Actividad por año (nótese que 2022 cubre sólo hasta marzo)", digits = 3)
+```
+
+### Distribución de `cantidad` por línea y por par (comprador, producto)
+
+```{r eda-cantidad}
+q_ui <- trx %>% group_by(colaborador, Material) %>%
+  summarise(q = sum(cantidad), f = n_distinct(invoice), .groups = "drop")
+
+cuantiles <- function(x) quantile(x, c(.25, .5, .75, .9, .95, .99, .999, 1))
+describir <- function(x, nombre) bind_cols(
+  tibble(variable = nombre, media = mean(x), asimetria = skewness(x), curtosis_exceso = kurtosis(x), gini = gini(x)),
+  as_tibble_row(cuantiles(x)))
+dist_tab <- bind_rows(describir(trx$cantidad, "cantidad por línea"), describir(q_ui$q, "q_ui = suma por (u,i)"))
+tabla(dist_tab, "Asimetría positiva y cola larga de la cantidad comprada", digits = 2)
+
+ggplot(q_ui, aes(q)) + geom_histogram(bins = 60, fill = "steelblue") + scale_x_log10() + scale_y_log10() +
+  labs(x = expression(q[ui] ~ "(escala log)"), y = "pares (u, i) (log)",
+       title = "Suma de unidades por par comprador-producto: cola larga marcada") + theme_minimal()
+```
+
+### Concentración del volumen (efecto Pareto)
+
+```{r eda-pareto}
+lorenz <- catalog %>% arrange(desc(unidades)) %>%
+  mutate(p_items = row_number() / n(), p_unidades = cumsum(unidades) / sum(unidades))
+g_items <- gini(catalog$unidades)
+top_share <- lorenz %>% filter(p_items <= 0.10) %>% summarise(s = max(p_unidades)) %>% pull(s)
+cat(sprintf("Gini de unidades por producto: %.3f | el 10%% de productos más vendidos concentra el %.1f%% de las unidades\n",
+            g_items, 100 * top_share))
+ggplot(lorenz, aes(p_items, p_unidades)) + geom_line(linewidth = 1, colour = "firebrick") +
+  geom_abline(linetype = 2) + scale_x_continuous(labels = scales::percent) + scale_y_continuous(labels = scales::percent) +
+  labs(x = "Proporción acumulada de productos (ordenados por ventas)", y = "Proporción acumulada de unidades",
+       title = sprintf("Curva de concentración de ventas por producto (Gini = %.3f)", g_items)) + theme_minimal()
+tabla(head(catalog, 15) %>% select(rank_popularidad, Material, description, unidades, compradores, formula_medica, IVA),
+      "Los 15 productos con más unidades (Ginkgo Biloba 40 mg domina el volumen)", digits = 0)
+```
+
+### Desgloses por `Sociedad facturadora`, `Creado desde` y `formula medica`
+
+```{r eda-desgloses}
+desglose <- function(var) {
+  trx %>% group_by(.data[[var]]) %>%
+    summarise(lineas = n(), unidades = sum(cantidad), facturas = n_distinct(invoice),
+              compradores = n_distinct(colaborador), productos = n_distinct(Material), .groups = "drop") %>%
+    mutate(p_lineas = lineas / sum(lineas)) %>% rename(nivel = 1) %>% mutate(variable = var, .before = 1)
+}
+bind_rows(desglose("Sociedad facturadora"), desglose("Creado desde"), desglose("formula medica")) %>%
+  tabla("Desglose del volumen transaccional por variable de contexto", digits = 3)
+
+# Actividad por comprador
+act_u <- q_ui %>% count(colaborador, name = "items_distintos")
+summary(act_u$items_distintos)
+```
+
+**Lectura del EDA.** La cantidad por línea es casi degenerada (mediana 1, máximo 20) pero su agregación por par $(u,i)$ tiene asimetría y curtosis muy altas: unos pocos pares acumulan hasta 263 unidades. Pocos productos concentran el volumen (Ginkgo Biloba 40 mg supera las 63.000 unidades, el 10 % de los productos concentra ≈ `r round(100*top_share)` % de las unidades), lo que anticipa el **sesgo de popularidad** que cualquier recomendador ingenuo heredará. El canal es mayoritariamente SAP (tienda física de colaboradores) con una fracción creciente de WEB, y los productos de prescripción (`formula medica = SI`) son una minoría de líneas, pero clínicamente sensibles.
+
+---
+
+# Fase 3 — Modelado de preferencia implícita y matriz usuario–ítem
+
+## Cuatro definiciones de $r_{u,i}$
+
+Para cada par (comprador $u$, producto $i$) y transacciones $t$:
+
+$$
+\begin{aligned}
+q_{u,i} &= \sum_t \text{cantidad}_{u,i,t} && \text{(suma bruta de unidades)}\\
+f_{u,i} &= \left|\{\text{invoice}: (u,i)\}\right| && \text{(frecuencia de recompra)}\\
+b_{u,i} &= \mathbb{I}(q_{u,i} > 0) && \text{(interacción binaria)}\\
+w_{u,i} &= \ln(1 + q_{u,i}) && \text{(amortiguación logarítmica; Hu et al., 2008)}\\
+c_{u,i} &= 1 + \alpha \ln(1 + q_{u,i}),\ \alpha = 40 && \text{(confianza de Hu et al., 2008)}
+\end{aligned}
+$$
+
+Todas comparten el mismo **soporte** (los mismos $\text{nnz}$), de modo que la dispersión es idéntica; difieren sólo en la *magnitud* asignada a cada interacción. En el coseno, $c_{u,i}$ con el desplazamiento $+1$ actúa como una contracción hacia la codificación binaria (la constante domina cuando $\alpha\ln(1+q)$ es pequeño), por lo que se espera que se comporte entre $b$ y $w$.
+
+```{r matrices-preferencia}
+users_all <- sort(unique(trx$colaborador)); items_all <- sort(unique(trx$Material))
+ui <- q_ui %>% mutate(u = match(colaborador, users_all), i = match(Material, items_all),
+                      b = 1, w = log1p(q), c = 1 + 40 * log1p(q))
+
+build_R <- function(x) sparseMatrix(i = ui$u, j = ui$i, x = x, dims = c(length(users_all), length(items_all)),
+                                    dimnames = list(users_all, items_all))
+R_list <- list(q = build_R(ui$q), f = build_R(ui$f), b = build_R(ui$b), w = build_R(ui$w), c = build_R(ui$c))
+R <- R_list$w   # definición elegida (justificación más abajo); se re-evalúa empíricamente en la Fase 7
+
+sparsity <- 1 - nnzero(R) / prod(dim(R))
+cat(sprintf("nnz(R) = %s | |U| x |I| = %s x %s | Sparsity = %.4f (%.2f%%)\n",
+            fmt_int(nnzero(R)), fmt_int(nrow(R)), fmt_int(ncol(R)), sparsity, 100 * sparsity))
+stopifnot(abs(sparsity - 0.95) < 0.01)
+```
+
+## Comparación estadística de las transformaciones
+
+*Nota:* en la definición binaria $b$ todos los valores no nulos valen 1, su varianza es cero y la curtosis queda indefinida (`NaN`); no es un error de cálculo.
+
+Tres diagnósticos complementarios: (i) **desigualdad y colas** de los valores no nulos (Gini, curtosis); (ii) **apalancamiento máximo** de un solo comprador sobre la norma de cada producto, $\ell_i = \max_u r_{u,i}^2 / \|\mathbf r_{\cdot i}\|_2^2 \in [1/n_i, 1]$, que mide directamente cuánto puede un comprador mayorista dominar el producto interno del coseno; (iii) **concordancia** entre las matrices de similitud ítem–ítem resultantes (Spearman sobre los $\binom{732}{2}$ pares y solapamiento Jaccard de los 10 vecinos más cercanos).
+
+```{r comparacion-transformaciones}
+# Similitud de coseno por columnas (definida formalmente en la Fase 4; aquí se usa para el diagnóstico)
+cos_cols <- function(M) {
+  nrm <- sqrt(colSums(M^2)); nrm[nrm == 0] <- 1
+  S <- as.matrix(crossprod(M %*% Diagonal(x = 1 / nrm))); dimnames(S) <- list(colnames(M), colnames(M)); S
+}
+leverage_max <- function(M) {           # ℓ_i por columna
+  M2 <- M^2; apply_max <- sapply(seq_len(ncol(M2)), function(j) { v <- M2[, j]; if (sum(v) == 0) NA else max(v) / sum(v) })
+  apply_max
+}
+diag_tab <- map_dfr(names(R_list), function(nm) {
+  M <- R_list[[nm]]; x <- M@x
+  tibble(definicion = nm, gini_valores = gini(x), curtosis_exceso = kurtosis(x), max_sobre_mediana = max(x) / median(x),
+         leverage_medio = mean(leverage_max(M), na.rm = TRUE),
+         p_items_leverage_gt_0.5 = mean(leverage_max(M) > 0.5, na.rm = TRUE))
+})
+tabla(diag_tab, "Diagnóstico de dominancia: cuanto mayor el apalancamiento, más puede un comprador mayorista gobernar la similitud", digits = 3)
+
+S_list <- map(R_list, cos_cols)
+ut <- upper.tri(S_list$q)
+pares <- combn(names(S_list), 2, simplify = FALSE)
+concord <- map_dfr(pares, function(p) {
+  A <- S_list[[p[1]]]; B <- S_list[[p[2]]]
+  topA <- apply(A - diag(diag(A)), 2, function(s) order(-s)[1:10]); topB <- apply(B - diag(diag(B)), 2, function(s) order(-s)[1:10])
+  jac <- mean(sapply(seq_len(ncol(A)), function(j) length(intersect(topA[, j], topB[, j])) / length(union(topA[, j], topB[, j]))))
+  tibble(def_1 = p[1], def_2 = p[2], spearman_S = cor(A[ut], B[ut], method = "spearman"), jaccard_top10 = jac)
+})
+tabla(concord, "Concordancia entre matrices ítem-ítem bajo distintas definiciones de preferencia", digits = 3)
+```
+
+```{r ejemplo-dominancia}
+# Ejemplo concreto: contribución del comprador con mayor q al producto interno <r_i, r_j> para el par más vendido
+i1 <- catalog$Material[1]; i2 <- catalog$Material[2]
+contrib <- map_dfr(c("q", "w", "b"), function(nm) {
+  M <- R_list[[nm]]; v <- as.numeric(M[, i1] * M[, i2]); tibble(definicion = nm, share_top1_usuario = max(v) / sum(v),
+                                                               share_top1pct_usuarios = sum(sort(v, decreasing = TRUE)[1:ceiling(0.01 * sum(v > 0))]) / sum(v))
+})
+tabla(contrib, sprintf("Participación de los compradores más intensos en el producto interno ⟨r_i, r_j⟩ para %s vs %s", i1, i2), digits = 3)
+```
+
+**Decisión metodológica.** Con la suma bruta $q$, el apalancamiento medio de un solo comprador sobre la norma de un producto y la participación del 1 % de compradores más intensos en el producto interno son sustancialmente mayores que con $w$ o $b$: un comprador que adquiere 263 unidades pesa $263^2 \approx 69.000$ veces más que uno de 1 unidad en $\langle \mathbf r_i, \mathbf r_j\rangle$, de modo que la similitud entre dos productos queda gobernada por los pocos mayoristas que compran ambos, no por la co-ocurrencia poblacional. La codificación binaria $b$ elimina el problema pero descarta la **intensidad** (recompra) que sí es informativa en farmacia (tratamientos crónicos). La transformación $w=\ln(1+q)$ es la elección óptima: es monótona (preserva el orden de preferencia), cóncava (rendimientos decrecientes: la unidad 100 informa menos que la segunda), reduce el apalancamiento a niveles cercanos al binario y tiene respaldo teórico como función de confianza en feedback implícito (Hu et al., 2008). $f$ (recompra) se comporta de forma parecida a $w$ y se conserva como variable auxiliar. La elección se **valida empíricamente** en la Fase 7, donde el recomendador ítem–ítem se evalúa con $q$, $b$ y $w$ sobre la partición temporal.
+
+---
+
+# Fase 4 — Similitud de coseno sobre vectores dispersos y validación numérica
+
+## Formalización e implementación vectorizada
+
+Para la matriz $R$ con columnas $\mathbf r_{\cdot i}$ (perfil del producto $i$ en $\mathbb R_{\ge 0}^{|U|}$), la similitud ítem–ítem es
+$$
+S_{ij} = \cos(\theta_{ij}) = \frac{\langle \mathbf r_{\cdot i}, \mathbf r_{\cdot j} \rangle}{\|\mathbf r_{\cdot i}\|_2 \|\mathbf r_{\cdot j}\|_2}
+\quad\Longleftrightarrow\quad
+S = \tilde R^{\top} \tilde R,\qquad \tilde R = R\, D^{-1},\ D = \operatorname{diag}(\|\mathbf r_{\cdot 1}\|_2, \dots, \|\mathbf r_{\cdot |I|}\|_2).
+$$
+Como $R \ge 0$, todos los vectores viven en el ortante no negativo y $S_{ij}\in[0,1]$. La implementación normaliza las columnas con un producto por una matriz diagonal dispersa y calcula `crossprod` (para usuarios, `tcrossprod` sobre filas normalizadas): coste $O(\text{nnz}(R)\cdot \bar d)$ en lugar de $O(|U||I|^2)$ del `apply` denso. Las columnas de norma cero (productos sin compras en una partición) reciben similitud 0 por convención, evitando $0/0$.
+
+```{r cos-sparse}
+cos_similarity_sparse <- function(M, margin = 2) {
+  # M: dgCMatrix usuarios x items. margin = 2 -> similitud entre columnas (items); margin = 1 -> entre filas (usuarios)
+  stopifnot(inherits(M, "sparseMatrix"))
+  if (margin == 1) M <- t(M)
+  nrm <- sqrt(colSums(M^2)); nz <- nrm > 0; nrm[!nz] <- 1
+  Mn <- M %*% Diagonal(x = 1 / nrm)
+  S <- as.matrix(crossprod(Mn))
+  S[!nz, ] <- 0; S[, !nz] <- 0
+  diag(S)[nz] <- 1
+  dimnames(S) <- list(colnames(M), colnames(M))
+  S
+}
+normalize_rows <- function(M) { nrm <- sqrt(rowSums(M^2)); nrm[nrm == 0] <- 1; Mn <- Diagonal(x = 1 / nrm) %*% M; dimnames(Mn) <- dimnames(M); Mn }
+
+t0 <- Sys.time()
+S_item <- cos_similarity_sparse(R, margin = 2)       # 732 x 732
+cat("Tiempo S_item:", round(as.numeric(Sys.time() - t0, units = "secs"), 2), "s | dim:", dim(S_item),
+    "| simétrica:", isSymmetric(S_item), "| rango de valores:", round(range(S_item), 4), "\n")
+```
+
+## Validación contra `lsa::cosine()` y contra la función del tutorial
+
+```{r validacion-cos}
+set.seed(SEED)
+pares_val <- replicate(5, sample(items_all, 2), simplify = FALSE)
+val <- map_dfr(pares_val, function(p) {
+  a <- as.numeric(R[, p[1]]); b <- as.numeric(R[, p[2]])
+  a_na <- replace(a, a == 0, NA); b_na <- replace(b, b == 0, NA)   # codificación "NA" del tutorial
+  tibble(item_i = p[1], item_j = p[2],
+         sparse = S_item[p[1], p[2]], lsa = as.numeric(lsa::cosine(a, b)), tutorial_NA = cos_similarity(a_na, b_na),
+         abs_diff_lsa = abs(sparse - lsa), abs_diff_tutorial = abs(sparse - tutorial_NA))
+})
+tabla(val, "Exactitud numérica: implementación dispersa vs lsa::cosine y vs cos_similarity con NA", digits = 14)
+stopifnot(all(val$abs_diff_lsa < 1e-12), all(val$abs_diff_tutorial < 1e-12))
+```
+
+### ¿Por qué tratar los ceros como `NA` distorsiona la norma del denominador?
+
+La tabla anterior demuestra que `cos_similarity()` con `na.rm = TRUE` es *numéricamente* idéntica al cero explícito. El sesgo aparece cuando se toma en serio la semántica «`NA` = desconocido»: el estimador coherente con ese supuesto es el **coseno pairwise-complete**, que calcula producto interno y normas **sólo sobre los usuarios co-observados** $U_{ij} = \{u : r_{u,i}>0 \wedge r_{u,j}>0\}$:
+$$
+\cos^{\text{pw}}_{ij} = \frac{\sum_{u\in U_{ij}} r_{u,i} r_{u,j}}{\sqrt{\sum_{u\in U_{ij}} r_{u,i}^2}\sqrt{\sum_{u\in U_{ij}} r_{u,j}^2}}.
+$$
+Al **recortar la norma** del denominador a $U_{ij}$, se elimina del denominador la evidencia de todos los compradores que adquirieron $i$ *sin* adquirir $j$ —justamente la evidencia de que $i$ y $j$ **no** co-ocurren—, por lo que la similitud se infla y dos productos con un único comprador en común alcanzan $\cos^{\text{pw}} = 1$. En datos implícitos la ausencia **sí** es información (ausencia de compra observada), de modo que la norma debe calcularse sobre todo $U$.
+
+```{r cos-pairwise}
+cos_pairwise <- function(a, b) { k <- a > 0 & b > 0; if (!any(k)) return(0); sum(a[k] * b[k]) / (sqrt(sum(a[k]^2)) * sqrt(sum(b[k]^2))) }
+set.seed(SEED + 1)
+muestra <- replicate(400, sample(items_all, 2), simplify = FALSE)
+pw <- map_dfr(muestra, function(p) {
+  a <- as.numeric(R[, p[1]]); b <- as.numeric(R[, p[2]])
+  tibble(cos_cero_explicito = S_item[p[1], p[2]], cos_pairwise = cos_pairwise(a, b), usuarios_comunes = sum(a > 0 & b > 0))
+}) %>% filter(usuarios_comunes > 0)
+cat(sprintf("Pares con usuarios comunes: %d | mediana cos (cero explícito) = %.3f | mediana cos pairwise = %.3f | pairwise > 0.95 en %.1f%% de pares\n",
+            nrow(pw), median(pw$cos_cero_explicito), median(pw$cos_pairwise), 100 * mean(pw$cos_pairwise > 0.95)))
+ggplot(pw, aes(cos_cero_explicito, cos_pairwise, colour = log10(usuarios_comunes))) + geom_point(alpha = .6) +
+  geom_abline(linetype = 2) + scale_colour_viridis_c(name = "log10 usuarios\ncomunes") +
+  labs(x = "Coseno con ceros explícitos (correcto para feedback implícito)", y = "Coseno pairwise-complete (NA = faltante)",
+       title = "Interpretar la ausencia como NA infla sistemáticamente la similitud") + theme_minimal()
+```
+
+## Interpretación geométrica
+
+Un coseno $S_{ij} = 0{,}80$ significa que los perfiles de compra de $i$ y $j$ forman un ángulo $\theta = \arccos(0{,}80) \approx `r round(acos(0.8)*180/pi, 2)`^\circ$ en $\mathbb R_{\ge 0}^{|U|}$. Como ambos vectores son no negativos, el ángulo máximo posible es $90^\circ$ (soporte disjunto: nadie compra ambos) y el mínimo $0^\circ$ (perfiles proporcionales: los mismos compradores con intensidades proporcionales). La métrica es **invariante a la escala** del vector: un producto comprado por los mismos usuarios en cantidades dobles tiene coseno 1 con el original; por eso el coseno no castiga ni premia la popularidad absoluta, aunque los productos muy populares tienen soporte amplio y tienden a tener cosenos moderados con *muchos* ítems.
+
+```{r dist-S}
+s_off <- S_item[upper.tri(S_item)]
+cat(sprintf("Similitudes fuera de la diagonal: media %.3f | mediana %.3f | P90 %.3f | P99 %.3f | proporción exactamente 0: %.3f\n",
+            mean(s_off), median(s_off), quantile(s_off, .9), quantile(s_off, .99), mean(s_off == 0)))
+ggplot(tibble(s = s_off), aes(s)) + geom_histogram(bins = 60, fill = "darkorange") +
+  geom_vline(xintercept = 0.8, linetype = 2) + annotate("text", x = 0.8, y = Inf, label = "cos = 0.80 (θ ≈ 36.9°)", vjust = 2, hjust = -0.05) +
+  labs(x = "S_ij", y = "pares de productos", title = "Distribución de la similitud ítem-ítem (matriz 732 x 732)") + theme_minimal()
+```
+
+---
+
+# Fase 5 — Filtrado colaborativo ítem–ítem
+
+## `item_recommendation()` con penalización opcional de popularidad
+
+Dado un producto semilla $i$, se devuelven los $n$ productos con mayor $S_{ij}$. Se ofrecen dos correcciones opcionales del sesgo de popularidad:
+
+* **IUF — Inverse User Frequency** (Breese, Heckerman & Kadie, 1998): un comprador que adquiere muchos productos distintos es menos informativo sobre la afinidad entre dos de ellos. Se pondera cada fila por $\phi_u = \ln\!\big(|I| / n_u\big)$, $n_u = |I_u|$, y se recalcula el coseno sobre $\operatorname{diag}(\sqrt{\phi_u})\,R$, lo que equivale al coseno ponderado $\sum_u \phi_u r_{ui}r_{uj} / \sqrt{\sum_u \phi_u r_{ui}^2 \sum_u \phi_u r_{uj}^2}$.
+* **Descuento de popularidad** del candidato: $\tilde S_{ij} = S_{ij} / n_j^{\beta}$ con $\beta \in [0,1]$ ($n_j$ = número de compradores de $j$; $\beta=0$ desactiva), combinado con un **soporte mínimo de co-compra** $|U_{ij}| \ge m$ que impide que un par observado en uno o dos compradores (co-ocurrencia espuria) ascienda por el mero hecho de ser raro. Es la contrapartida ítem–ítem del *IDF*; su efecto sobre la precisión se cuantifica en la Fase 7.
+
+```{r item-recommendation}
+# Matriz IUF
+n_u <- rowSums(R > 0); phi_u <- log(ncol(R) / pmax(n_u, 1))
+S_item_iuf <- cos_similarity_sparse(Diagonal(x = sqrt(phi_u)) %*% R, margin = 2)
+n_i <- colSums(R > 0)   # compradores por producto
+co_buyers <- as.matrix(crossprod(R > 0)); dimnames(co_buyers) <- dimnames(S_item)   # compradores en común
+
+item_recommendation <- function(material_id, sim_matrix = S_item, cat_df = catalog, n = 10, beta = 0, min_common = 0) {
+  stopifnot(material_id %in% rownames(sim_matrix), beta >= 0)
+  s <- sim_matrix[material_id, ]; s[material_id] <- -Inf
+  if (min_common > 0) s[co_buyers[material_id, names(s)] < min_common] <- -Inf   # soporte mínimo de co-compra
+  if (beta > 0) s <- s / (pmax(n_i[names(s)], 1) ^ beta)
+  idx <- order(-s)[seq_len(n)]
+  tibble(Material = names(s)[idx], score = s[idx], similitud = sim_matrix[material_id, names(s)[idx]],
+         compradores_comunes = co_buyers[material_id, names(s)[idx]]) %>%
+    filter(is.finite(score), score > 0) %>%
+    left_join(cat_df %>% select(Material, description, formula_medica, IVA, compradores, rank_popularidad), by = "Material") %>%
+    mutate(semilla = material_id, semilla_desc = cat_df$description[match(material_id, cat_df$Material)], .before = 1)
+}
+
+# ¿Mejora IUF la especificidad? Cobertura del catálogo y popularidad media de las listas top-10 de TODAS las semillas
+especificidad <- function(S, beta = 0) {
+  recs <- map(items_all, ~ item_recommendation(.x, S, catalog, n = 10, beta = beta)$Material)
+  tibble(cobertura_catalogo = n_distinct(unlist(recs)) / length(items_all),
+         rank_popularidad_medio = mean(catalog$rank_popularidad[match(unlist(recs), catalog$Material)]),
+         p_recs_top20_populares = mean(unlist(recs) %in% catalog$Material[1:20]))
+}
+bind_rows(mutate(especificidad(S_item), variante = "coseno"),
+          mutate(especificidad(S_item_iuf), variante = "coseno + IUF"),
+          mutate(especificidad(S_item, beta = 0.3), variante = "coseno, β = 0.3"),
+          mutate(especificidad(S_item, beta = 0.5), variante = "coseno, β = 0.5")) %>% relocate(variante) %>%
+  tabla("Especificidad de las listas top-10 sobre las 732 semillas (menor popularidad media y mayor cobertura = menos sesgo)", digits = 3)
+```
+
+## Seis casos de categorías terapéuticas distintas
+
+```{r casos-clinicos, results='asis'}
+casos <- tribble(
+  ~Material,    ~categoria,
+  "300000712",  "Fitoterapéutico / SNC (Ginkgo biloba 40 mg)",
+  "300001925",  "Cardiometabólico (Metformina 850 mg)",
+  "300000738",  "Analgésico-antipirético (Dolofen 500 mg, acetaminofén)",
+  "300001535",  "Dermatológico antimicótico (Clotrimazol crema tópica)",
+  "300000869",  "Vitaminas / suplementos (Vitamina E 400 UI)",
+  "300001313",  "Prescripción médica (Isotretinoína 20 mg, fórmula médica = SI)"
+)
+stopifnot(all(casos$Material %in% items_all))
+casos_recs <- map_dfr(seq_len(nrow(casos)), function(k) {
+  item_recommendation(casos$Material[k], S_item, catalog, n = 10) %>% mutate(categoria = casos$categoria[k], .before = 1)
+})
+casos_recs_beta <- map_dfr(casos$Material, ~ item_recommendation(.x, S_item, catalog, n = 6, beta = 0.3, min_common = 20))
+for (k in seq_len(nrow(casos))) {
+  print(tabla(casos_recs %>% filter(semilla == casos$Material[k]) %>%
+                select(Material, description, similitud, compradores_comunes, compradores, formula_medica, rank_popularidad),
+              paste0(casos$categoria[k], " — semilla ", casos$Material[k], ": ", catalog$description[match(casos$Material[k], catalog$Material)],
+                     " — coseno puro (top-10)"), digits = 3))
+  print(tabla(casos_recs_beta %>% filter(semilla == casos$Material[k]) %>%
+                select(Material, description, score, similitud, compradores_comunes, compradores, rank_popularidad),
+              paste0("   ↳ misma semilla con descuento de popularidad β = 0,3 y soporte ≥ 20 compradores comunes (top-6): vecinos específicos"), digits = 3))
+}
+```
+
+### Discusión con criterio clínico/farmacéutico
+
+**Lectura transversal.** Con el coseno puro, las seis listas comparten un mismo «núcleo» (Ginkgo biloba, Vitamina E, Nistatina + óxido de zinc, Nutrigel, Tapabocas, Lemovit C): son los productos de mayor soporte y, como un coseno entre vectores no negativos crece con el tamaño de la intersección de compradores, cualquier producto con miles de compradores es «vecino» de casi todo. Esto es el **sesgo de popularidad** anticipado en el EDA (Gini de unidades por producto = `r fmt(g_items, 3)`) y no un artefacto de la implementación: refleja que, en una tienda de colaboradores, la cesta típica contiene estos productos de consumo masivo. La segunda tabla de cada caso (descuento $\beta = 0{,}3$ + soporte $\ge 20$ compradores comunes) revela la **señal específica** que el coseno puro enmascara.
+
+1. **Ginkgo biloba 40 mg (fitoterapéutico, uso cognitivo/circulatorio).** Sus vecinos puros son Vitamina E (400/1000 UI), Omega 3 y Gestavit DHA: un *cluster* de suplementación antioxidante y de ácidos grasos clínicamente coherente (poblaciones de mediana edad que autogestionan «bienestar»). Los vecinos Nistatina + óxido de zinc y Clotrimazol crema no son complementarios sino **co-ocurrencia de cesta masiva** (productos de botiquín familiar con > 1.400 compradores en común): persisten incluso con $\beta = 0{,}3$ porque su soporte es enorme, lo que muestra que para la semilla más popular del catálogo el descuento debe ser mayor o combinarse con reglas de categoría.
+2. **Metformina 850 mg (antidiabético oral).** Es el caso más nítido de **complementariedad terapéutica**: la lista específica recupera G-MET 850/1000/500 mg (la metformina de marca de la propia compañía, es decir, sustitución intra-clase), tiras reactivas, lancetas, glucómetro y atorvastatina — exactamente el *bundle* de manejo del paciente diabético (control glucémico + riesgo cardiovascular). En la lista pura, estos ítems aparecen diluidos entre Nutrigel y Ginkgo. Un recomendador farmacéutico debe mostrar la lista específica, con la salvedad clínica de que sugerir *otra* metformina a quien ya la compra es sustitución de presentación, no complemento.
+3. **Dolofen 500 mg (acetaminofén, analgésico OTC).** Los vecinos específicos son otras presentaciones de Dolofen (CBG × 20, frasco × 200, oferta 20+10, Dolofen Forte): **sustitución de presentación**, que para el prototipo equivale a ofrecer el formato más conveniente (p. ej. el frasco × 200 al comprador recurrente). Tapabocas y Lemovit C (vitamina C) son co-ocurrencia **contextual** de la pandemia 2020–2021, no farmacológica; en un despliegue real convendría tratarla con ventanas temporales o decaimiento por antigüedad.
+4. **Clotrimazol crema tópica (antimicótico dermatológico).** La lista específica es farmacológicamente coherente: Clotrimazol 1 % tubo, Clotrimazol crema vaginal 1 %/2 %, Fluconazol 200 mg y Nistatina (antimicóticos tópicos y sistémicos para candidiasis cutánea y vaginal). Es el caso donde la co-compra refleja mejor un **episodio clínico** (tratamiento combinado tópico + oral de una micosis, o tratamiento de pareja). Klear Kids (jarabe para la tos infantil) es el único intruso: co-ocurrencia de botiquín familiar.
+5. **Vitamina E 400 UI (suplemento).** Vecinos: otras presentaciones de Vitamina E, Omega 3 y Ginkgo. Complementariedad de **hábito de consumo** (perfil de suplementación), no de indicación; la relación Vitamina E ↔ Ginkgo (similitud 0,78, la mayor del catálogo entre productos populares) sugiere un segmento de compradores estable al que conviene dirigir *bundles*.
+6. **Isotretinoína 20 mg (prescripción, acné severo).** Con sólo `r catalog$compradores[catalog$Material == "300001313"]` compradores, el coseno puro la asocia a productos masivos (similitudes ≤ 0,30, bajas en términos absolutos), pero la lista específica recupera Isoface 20 mg (misma molécula, marca propia) e Isotretinoína 10 mg: **sustitución intra-clase** con criterio de titulación de dosis. Aquí el criterio clínico impone una restricción adicional al prototipo: un producto con `formula medica = SI` debe mostrarse con la advertencia de prescripción y **nunca** como «otros clientes también compraron» a usuarios sin historial dermatológico; también explica por qué, en Fase 7, los productos de prescripción (`r sum(catalog$formula_medica == "SI")` materiales, ≈ `r fmt(100 * mean(trx[["formula medica"]] == "SI"), 2)` % de las líneas) prácticamente nunca entran en una lista top-10.
+
+**Conclusión de la Fase 5.** El coseno sobre $w_{u,i}$ captura simultáneamente tres mecanismos — complementariedad terapéutica (Metformina/tiras, Clotrimazol/Fluconazol), sustitución de presentación (Dolofen, Isotretinoína) y co-ocurrencia de cesta masiva (Ginkgo/Tapabocas) — y sólo el primero y el segundo tienen valor de recomendación. La variante con descuento de popularidad y soporte mínimo separa los mecanismos útiles del espurio, al precio (medido en la Fase 7) de una menor precisión global, porque la cesta masiva **también** predice compras futuras.
+
+---
+
+# Fase 6 — Filtrado colaborativo usuario–usuario y análisis de sensibilidad
+
+## `user_recommendation()` con verificación de exclusión del historial
+
+Para el comprador $u$: (1) se calcula el coseno entre su fila y todas las filas de $R$; (2) se seleccionan los $k$ vecinos más similares $N_k(u)$ con $s_{uv}>0$; (3) la puntuación de cada candidato es la **media ponderada por similitud** (Herlocker et al., 1999; sin centrado porque no hay escala de calificación que corregir)
+$$
+\hat r_{u,i} = \frac{\sum_{v \in N_k(u)} s_{uv}\, r_{v,i}}{\sum_{v\in N_k(u)} s_{uv}}, \qquad
+\text{sop}_{u,i} = \big|\{v \in N_k(u): r_{v,i} > 0\}\big| \ \ge\ \tau ;
+$$
+(4) se eliminan los productos de $I_u$ y se devuelven los $n$ de mayor $\hat r_{u,i}$. El soporte mínimo $\tau$ evita recomendar un producto que compró un único vecino (ruido). La función **aborta** (`stopifnot`) si algún producto recomendado está en el historial.
+
+```{r user-recommendation}
+R_norm_rows <- normalize_rows(R)   # filas con norma 1 (precálculo para el modo interactivo)
+
+user_recommendation <- function(user_id, R_train = R, n = 10, k = 20, min_support = 2,
+                                cat_df = catalog, verbose = FALSE) {
+  stopifnot(user_id %in% rownames(R_train), k >= 1, min_support >= 1)
+  Rn <- normalize_rows(R_train)
+  r_u <- Rn[user_id, , drop = FALSE]
+  sims <- as.numeric(Rn %*% t(r_u)); names(sims) <- rownames(R_train)   # coseno fila u vs todas las filas
+  sims[user_id] <- -Inf
+  vecinos <- head(order(-sims), k); vecinos <- vecinos[sims[vecinos] > 0]
+  if (!length(vecinos)) return(tibble())
+  s_v <- sims[vecinos]
+  R_v <- R_train[vecinos, , drop = FALSE]
+  score   <- as.numeric(crossprod(R_v, s_v)) / sum(s_v)                # media ponderada por similitud
+  soporte <- as.numeric(colSums(R_v > 0))
+  historial <- which(R_train[user_id, ] > 0)
+  cand <- tibble(Material = colnames(R_train), score = score, soporte = soporte) %>%
+    filter(soporte >= min_support, score > 0) %>%
+    filter(!Material %in% colnames(R_train)[historial]) %>%            # exclusión del historial
+    slice_max(score, n = n, with_ties = FALSE)
+  # --- Prueba unitaria: Î_u ∩ I_u = ∅ ---
+  stopifnot(length(intersect(cand$Material, colnames(R_train)[historial])) == 0)
+  out <- cand %>% left_join(cat_df %>% select(Material, description, formula_medica, rank_popularidad), by = "Material") %>%
+    mutate(user_id = user_id, k_vecinos = length(vecinos), .before = 1)
+  if (verbose) attr(out, "vecinos") <- tibble(vecino = names(s_v), similitud = s_v, items = rowSums(R_v > 0))
+  out
+}
+```
+
+## Caso auditado paso a paso
+
+```{r caso-auditado}
+set.seed(SEED + 2)
+# Elegimos un comprador de actividad mediana (entre 15 y 30 productos distintos) para que el caso sea legible
+cand_u <- names(n_u)[n_u >= 15 & n_u <= 30]; u_demo <- sample(cand_u, 1)
+hist_u <- tibble(Material = colnames(R)[R[u_demo, ] > 0], w = R[u_demo, R[u_demo, ] > 0]) %>%
+  left_join(catalog %>% select(Material, description), by = "Material") %>% arrange(desc(w))
+tabla(hist_u, sprintf("Paso 1 — Historial I_u del comprador %s (%d productos)", u_demo, nrow(hist_u)), digits = 3)
+
+rec_u <- user_recommendation(u_demo, R, n = 10, k = 20, min_support = 2, verbose = TRUE)
+tabla(attr(rec_u, "vecinos") %>% head(10), "Paso 2 — Los 10 vecinos más similares (de k = 20) y su similitud de coseno", digits = 3)
+tabla(rec_u %>% select(Material, description, score, soporte, formula_medica, rank_popularidad),
+      "Paso 3 — Recomendaciones (soporte ≥ 2) tras excluir el historial", digits = 3)
+
+# Paso 4 — Verificación explícita, además del stopifnot interno
+interseccion <- intersect(rec_u$Material, hist_u$Material)
+cat("Paso 4 — |Î_u ∩ I_u| =", length(interseccion), "->", if (length(interseccion) == 0) "DISJUNTOS ✔" else "ERROR", "\n")
+stopifnot(length(interseccion) == 0)
+
+# Prueba masiva: 300 compradores aleatorios
+set.seed(SEED + 3)
+viol <- map_int(sample(users_all, 300), function(u) {
+  r <- user_recommendation(u, R, n = 10, k = 20, min_support = 2); length(intersect(r$Material, colnames(R)[R[u, ] > 0]))
+})
+cat("Violaciones de exclusión en 300 compradores aleatorios:", sum(viol), "\n"); stopifnot(sum(viol) == 0)
+```
+
+## Infraestructura de evaluación (compartida con la Fase 7)
+
+Para evaluar sin fuga de información (*data leakage*) se construyen particiones temporales. Las funciones siguientes son **vectorizadas**: calculan las listas de todos los compradores de una cohorte con productos matriciales, en lugar de un bucle por usuario.
+
+```{r infra-evaluacion}
+# Partición temporal: devuelve R_train (misma indexación global de usuarios e items), cohorte y verdad (items nuevos)
+split_temporal <- function(trx, fin_train, ini_test, fin_test, pref = c("w", "q", "b", "f")) {
+  pref <- match.arg(pref)
+  tr <- trx %>% filter(fecha <= fin_train) %>% group_by(colaborador, Material) %>%
+    summarise(q = sum(cantidad), f = n_distinct(invoice), .groups = "drop") %>%
+    mutate(b = 1, w = log1p(q), u = match(colaborador, users_all), i = match(Material, items_all))
+  te <- trx %>% filter(fecha >= ini_test, fecha <= fin_test) %>% distinct(colaborador, Material)
+  R_tr <- sparseMatrix(i = tr$u, j = tr$i, x = tr[[pref]], dims = c(length(users_all), length(items_all)),
+                       dimnames = list(users_all, items_all))
+  seen <- tr %>% distinct(colaborador, Material)
+  nuevos <- te %>% anti_join(seen, by = c("colaborador", "Material")) %>% filter(colaborador %in% seen$colaborador)
+  cohorte <- sort(unique(nuevos$colaborador))
+  truth <- split(match(nuevos$Material, items_all), factor(nuevos$colaborador, levels = cohorte))
+  list(R_train = R_tr, cohorte = cohorte, truth = truth, pop_train = colSums(R_tr > 0),
+       units_train = tapply(tr$q, factor(tr$Material, levels = items_all), sum, default = 0),
+       n_test_users = n_distinct(te$colaborador), n_train_users = n_distinct(tr$colaborador),
+       n_items_cold = sum(!unique(te$Material) %in% unique(tr$Material)))
+}
+
+top_n_idx <- function(s, n) { ok <- which(is.finite(s) & s > 0); if (!length(ok)) return(integer(0)); ok[order(-s[ok])][seq_len(min(n, length(ok)))] }
+listas_desde_scores <- function(score_mat, seen_mat, n = 10) {     # seen_mat: lógica (cohorte x items) -> excluye historial
+  score_mat[seen_mat] <- -Inf
+  lapply(seq_len(nrow(score_mat)), function(r) top_n_idx(score_mat[r, ], n))
+}
+
+# Recomendador ítem-ítem para una cohorte: score_u = r_u^T S  (Deshpande & Karypis, 2004), con diag(S) = 0
+scores_item_item <- function(sp, S, cohorte) { S0 <- S; diag(S0) <- 0; as.matrix(sp$R_train[cohorte, , drop = FALSE] %*% S0) }
+
+# Recomendador usuario-usuario vectorizado: Su (cohorte x U) -> top-k por fila -> media ponderada y soporte
+sim_usuarios_cohorte <- function(sp, cohorte) { Rn <- normalize_rows(sp$R_train); Su <- as.matrix(Rn[cohorte, , drop = FALSE] %*% t(Rn))
+  Su[cbind(seq_along(cohorte), match(cohorte, rownames(Rn)))] <- 0; Su }
+topk_sparse <- function(Su, k) {
+  idx <- t(apply(Su, 1, function(s) { o <- order(-s)[seq_len(k)]; o[s[o] <= 0] <- NA; o }))
+  if (k == 1) idx <- matrix(idx, ncol = 1)
+  ii <- rep(seq_len(nrow(Su)), times = k); jj <- as.vector(idx); keep <- !is.na(jj)
+  sparseMatrix(i = ii[keep], j = jj[keep], x = Su[cbind(ii[keep], jj[keep])], dims = dim(Su))
+}
+scores_user_user <- function(sp, Su, k, tau) {
+  Sk <- topk_sparse(Su, k)
+  num <- as.matrix(Sk %*% sp$R_train); den <- pmax(rowSums(Sk), 1e-12)
+  score <- num / den
+  soporte <- as.matrix((Sk > 0) %*% (sp$R_train > 0))
+  score[soporte < tau] <- 0
+  score
+}
+scores_baseline <- function(sp, cohorte) matrix(as.numeric(sp$units_train), nrow = length(cohorte), ncol = length(items_all), byrow = TRUE)
+
+# Métricas por usuario @K
+metricas_usuario <- function(recs, truth, K = 10) {
+  map2_dfr(recs, truth, function(rec, tr) {
+    hits <- rec %in% tr; nh <- sum(hits)
+    dcg <- sum(1 / log2(which(hits) + 1)); idcg <- sum(1 / log2(seq_len(min(length(tr), K)) + 1))
+    tibble(hit = as.integer(nh > 0), precision = nh / K, recall = nh / length(tr), ndcg = dcg / idcg, len = length(rec))
+  })
+}
+# Métricas de lista: cobertura del catálogo y diversidad intra-lista (ILD, Ziegler et al., 2005) con distancia 1 - S
+metricas_lista <- function(recs, S) {
+  ild <- map_dbl(recs, function(r) if (length(r) < 2) NA_real_ else { D <- 1 - S[r, r]; mean(D[upper.tri(D)]) })
+  tibble(cobertura = n_distinct(unlist(recs)) / ncol(S), ILD = mean(ild, na.rm = TRUE), long_media = mean(lengths(recs)))
+}
+```
+
+## Grid search de $k$ y $\tau$ sobre una partición de **validación** (sin tocar la prueba)
+
+Para no contaminar la evaluación final (Fase 7), los hiperparámetros se eligen en una partición anterior: entrenamiento hasta `2019-12-31` y validación en `2020`. Se reporta el efecto de $k\in\{5,10,20,30,50\}$ y $\tau\in\{1,2,3,5\}$ sobre cobertura del catálogo, ILD y precisión/aciertos.
+
+```{r grid-search}
+sp_val <- split_temporal(trx, as.Date("2019-12-31"), as.Date("2020-01-01"), as.Date("2020-12-31"), pref = "w")
+cat(sprintf("Validación: N_eval = %d compradores con items nuevos en 2020\n", length(sp_val$cohorte)))
+seen_val <- as.matrix(sp_val$R_train[sp_val$cohorte, ] > 0)
+S_val <- cos_similarity_sparse(sp_val$R_train)
+Su_val <- sim_usuarios_cohorte(sp_val, sp_val$cohorte)
+
+grid <- expand_grid(k = c(5, 10, 20, 30, 50, 100, 150, 200), tau = c(1, 2, 3, 5))   # k = 100–200: extensión para que el óptimo no quede en el borde de la malla
+t0 <- Sys.time()
+grid_res <- pmap_dfr(grid, function(k, tau) {
+  recs <- listas_desde_scores(scores_user_user(sp_val, Su_val, k, tau), seen_val, 10)
+  bind_cols(tibble(k = k, tau = tau), metricas_usuario(recs, sp_val$truth) %>% summarise(across(c(hit, precision, recall, ndcg), mean)),
+            metricas_lista(recs, S_val))
+})
+cat("Tiempo grid (32 configuraciones):", round(as.numeric(Sys.time() - t0, units = "secs"), 1), "s\n")
+tabla(grid_res %>% rename(HitRate10 = hit, Precision10 = precision, Recall10 = recall, NDCG10 = ndcg),
+      "Sensibilidad del recomendador usuario-usuario a k (vecinos) y τ (soporte mínimo) — partición de validación 2020", digits = 4)
+
+grid_long <- grid_res %>% pivot_longer(c(precision, hit, cobertura, ILD), names_to = "metrica", values_to = "valor")
+ggplot(grid_long, aes(k, valor, colour = factor(tau), group = tau)) + geom_line() + geom_point() +
+  facet_wrap(~ metrica, scales = "free_y") + labs(colour = "τ", title = "Compromiso precisión-cobertura-diversidad al variar k y τ") + theme_minimal()
+
+best_uu <- grid_res %>% slice_max(precision, n = 1, with_ties = FALSE)
+cat(sprintf("Configuración seleccionada por Precision@10 en validación: k = %d, τ = %d\n", best_uu$k, best_uu$tau))
+k_borde <- best_uu$k == max(grid$k)
+cfg_div <- grid_res %>% filter(k == 30, tau == 2)
+cat(sprintf("¿Óptimo en el borde de la malla? %s | Configuración de diversidad (k = 30, τ = 2): Precision@10 = %.4f, cobertura = %.3f\n",
+            ifelse(k_borde, "sí", "no"), cfg_div$precision, cfg_div$cobertura))
+```
+
+**Lectura del análisis de sensibilidad.** (i) **$k$ domina sobre $\tau$**: la precisión y el acierto crecen monótonamente con $k$ en toda la malla, y con $k \ge 50$ el soporte mínimo deja de tener efecto porque casi todo candidato con puntuación positiva ya está respaldado por varios vecinos. (ii) Con $k$ pequeño, $\tau$ alto es destructivo: para $k=5$ y $\tau = 5$ se exige unanimidad de los cinco vecinos, las listas quedan casi vacías (longitud media < 1) y el acierto se desploma. (iii) Existe un **compromiso precisión–cobertura–diversidad**: al aumentar $k$ la cobertura del catálogo cae (de ≈ 0,57 con $k=5$ a ≈ 0,16 con $k=100$) y la ILD disminuye, porque vecindarios grandes convergen hacia la media poblacional y recomiendan los mismos productos populares — el usuario–usuario con $k \to |U|$ degenera en la línea base de popularidad. (iv) La malla se amplió hasta $k = 200$ para comprobar que el óptimo no quedara en su borde: la configuración de máxima precisión es $k = `r best_uu$k`$, $\tau = `r best_uu$tau`$ (Precision@10 = `r fmt(best_uu$precision, 4)`, cobertura = `r fmt(best_uu$cobertura, 3)`)`r if (k_borde) ", que sigue en el borde: la precisión apenas crece con k y el recomendador converge a la popularidad" else ", en el interior de la malla"`. La ganancia marginal es decreciente y la cobertura cae con $k$. Se adopta la configuración de máxima precisión para la evaluación de la Fase 7, pero **para el prototipo se usa $k = 30$, $\tau = 2$** (Precision@10 = `r fmt(cfg_div$precision, 4)`, cobertura = `r fmt(cfg_div$cobertura, 3)`): con vecindarios grandes, dos compradores cualesquiera reciben casi la misma lista de productos masivos, lo que en la sustentación se percibe como «recomendaciones que no tienen que ver con el comprador». La sección *Configuración del recomendador del prototipo* evalúa esta elección en la partición de prueba.
+
+---
+
+# Fase 7 — Evaluación temporal offline e inferencia estadística contra la línea base
+
+## Diseño experimental
+
+* $\mathcal T_{\text{train}}$: transacciones con `fecha` $\le$ 2020-12-31. $\mathcal T_{\text{test}}$: 2021-01-01 a 2022-03-31.
+* **Cohorte** $U_{\text{eval}}$: compradores activos en ambos periodos con $I_{u,\text{new}} = I_{u,\text{test}}\setminus I_{u,\text{train}} \neq \emptyset$.
+* Métricas para $K=10$:
+$$
+\text{HitRate@}K = \tfrac{1}{|U_{\text{eval}}|}\sum_u \mathbb I\big(|\hat I_u(K)\cap I_{u,\text{new}}|>0\big),\quad
+\text{Precision@}K = \tfrac{1}{|U_{\text{eval}}|}\sum_u \tfrac{|\hat I_u(K)\cap I_{u,\text{new}}|}{K},
+$$
+$$
+\text{Recall@}K = \tfrac{1}{|U_{\text{eval}}|}\sum_u \tfrac{|\hat I_u(K)\cap I_{u,\text{new}}|}{|I_{u,\text{new}}|},\quad
+\text{NDCG@}K = \tfrac{1}{|U_{\text{eval}}|}\sum_u \frac{\sum_{p=1}^{K} \mathbb I(\hat i_{u,p}\in I_{u,\text{new}})/\log_2(p+1)}{\sum_{p=1}^{\min(K,|I_{u,\text{new}}|)} 1/\log_2(p+1)}.
+$$
+* **Línea base**: los 10 productos más vendidos (unidades) en $\mathcal T_{\text{train}}$ que el comprador aún no ha adquirido.
+* Las listas no se rellenan con productos populares cuando un método produce menos de 10 candidatos (se reporta la longitud media), para no mezclar métodos.
+
+```{r split-test}
+sp <- split_temporal(trx, as.Date("2020-12-31"), as.Date("2021-01-01"), as.Date("2022-03-31"), pref = "w")
+N_eval <- length(sp$cohorte)
+cat(sprintf("Compradores en train: %s | en test: %s | cohorte evaluable N_eval = %s | productos nuevos sólo en test (cold-start absoluto): %d\n",
+            fmt_int(sp$n_train_users), fmt_int(sp$n_test_users), fmt_int(N_eval), sp$n_items_cold))
+cat(sprintf("Items nuevos por comprador en la cohorte: mediana %d, media %.1f, máximo %d\n",
+            median(lengths(sp$truth)), mean(lengths(sp$truth)), max(lengths(sp$truth))))
+seen_te <- as.matrix(sp$R_train[sp$cohorte, ] > 0)
+S_tr <- cos_similarity_sparse(sp$R_train)
+S_tr_iuf <- { phi <- log(ncol(sp$R_train) / pmax(rowSums(sp$R_train > 0), 1)); cos_similarity_sparse(Diagonal(x = sqrt(phi)) %*% sp$R_train) }
+Su_te <- sim_usuarios_cohorte(sp, sp$cohorte)
+# Variante β de la Fase 5 con el MISMO criterio: descuento n_j^0,3 y soporte mínimo de 20 compradores en común
+co_tr <- as.matrix(crossprod(sp$R_train > 0))
+S_beta_tr <- as.matrix(S_tr); S_beta_tr[co_tr < 20] <- 0
+S_beta_tr <- S_beta_tr %*% diag(1 / pmax(sp$pop_train, 1)^0.3)
+
+recs <- list(
+  baseline  = listas_desde_scores(scores_baseline(sp, sp$cohorte), seen_te, 10),
+  item_item = listas_desde_scores(scores_item_item(sp, S_tr, sp$cohorte), seen_te, 10),
+  item_item_iuf = listas_desde_scores(scores_item_item(sp, S_tr_iuf, sp$cohorte), seen_te, 10),
+  item_item_beta = listas_desde_scores(scores_item_item(sp, S_beta_tr, sp$cohorte), seen_te, 10),
+  user_user = listas_desde_scores(scores_user_user(sp, Su_te, best_uu$k, best_uu$tau), seen_te, 10)
+)
+per_user <- imap_dfr(recs, ~ metricas_usuario(.x, sp$truth) %>% mutate(metodo = .y, usuario = sp$cohorte))
+resumen_metricas <- per_user %>% group_by(metodo) %>%
+  summarise(HitRate10 = mean(hit), Precision10 = mean(precision), Recall10 = mean(recall), NDCG10 = mean(ndcg), long_media = mean(len), .groups = "drop")
+listas_tab <- imap_dfr(recs, ~ metricas_lista(.x, S_tr) %>% mutate(metodo = .y))
+tabla(left_join(resumen_metricas, listas_tab %>% select(metodo, cobertura, ILD), by = "metodo"),
+      sprintf("Evaluación temporal (train ≤ 2020-12-31, test 2021-01 a 2022-03), N_eval = %d", N_eval), digits = 4)
+```
+
+## Intervalos de confianza del 95 %
+
+* **HitRate@10** es una proporción: intervalo de **Wilson** (Wilson, 1927; recomendado por Brown, Cai & DasGupta, 2001):
+$\displaystyle \frac{\hat p + \frac{z^2}{2n} \pm z\sqrt{\frac{\hat p(1-\hat p)}{n} + \frac{z^2}{4n^2}}}{1 + z^2/n}$, $z = 1{,}96$.
+* **Precision@10** y **NDCG@10** son medias de variables acotadas y muy asimétricas: **bootstrap no paramétrico percentil** sobre compradores, $B = 2.000$ réplicas (Efron & Tibshirani, 1993).
+
+```{r intervalos}
+wilson_ci <- function(x, n, z = qnorm(0.975)) {
+  p <- x / n; den <- 1 + z^2 / n; cen <- (p + z^2 / (2 * n)) / den; half <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2)) / den
+  c(lower = cen - half, upper = cen + half)
+}
+boot_ci <- function(x, B = 2000, seed = SEED) {
+  set.seed(seed); n <- length(x)
+  idx <- matrix(sample.int(n, n * B, replace = TRUE), nrow = B)
+  means <- rowMeans(matrix(x[idx], nrow = B))
+  c(lower = unname(quantile(means, 0.025)), upper = unname(quantile(means, 0.975)), se = sd(means))
+}
+ic_tab <- per_user %>% group_by(metodo) %>% summarise(
+  n = n(), HitRate10 = mean(hit), HR_lo = wilson_ci(sum(hit), n())["lower"], HR_hi = wilson_ci(sum(hit), n())["upper"],
+  Precision10 = mean(precision), P_lo = boot_ci(precision)["lower"], P_hi = boot_ci(precision)["upper"],
+  NDCG10 = mean(ndcg), N_lo = boot_ci(ndcg)["lower"], N_hi = boot_ci(ndcg)["upper"], .groups = "drop")
+tabla(ic_tab, "Intervalos de confianza del 95 % (Wilson para HitRate@10; bootstrap percentil B = 2.000 para Precision@10 y NDCG@10)", digits = 4)
+
+ic_long <- bind_rows(
+  ic_tab %>% transmute(metodo, metrica = "HitRate@10", est = HitRate10, lo = HR_lo, hi = HR_hi),
+  ic_tab %>% transmute(metodo, metrica = "Precision@10", est = Precision10, lo = P_lo, hi = P_hi),
+  ic_tab %>% transmute(metodo, metrica = "NDCG@10", est = NDCG10, lo = N_lo, hi = N_hi))
+ggplot(ic_long, aes(metodo, est, colour = metodo)) + geom_pointrange(aes(ymin = lo, ymax = hi)) +
+  facet_wrap(~ metrica, scales = "free_y") + labs(y = "estimación e IC 95 %", x = NULL, title = "Recomendadores vs línea base Top-10 más vendidos") +
+  theme_minimal() + theme(legend.position = "none", axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+## Pruebas de hipótesis pareadas frente a la línea base
+
+Cada comprador se evalúa con todos los métodos, de modo que las comparaciones son **pareadas**:
+
+* **McNemar** para HitRate@10 (acierto sí/no por comprador). Con $b$ = compradores que aciertan con el método pero no con la base y $c$ = lo contrario, $\chi^2 = (|b-c|-1)^2/(b+c)$ (con corrección de continuidad); se reporta también la versión exacta binomial y la **razón de momios de pares discordantes** $\text{OR} = b/c$ y la **$h$ de Cohen** como tamaños del efecto.
+* **Wilcoxon de rangos con signo** para Precision@10 y NDCG@10 (distribuciones discretas y asimétricas; la $t$ pareada se reporta como referencia). Tamaño del efecto: $r = |Z|/\sqrt{n'}$ ($n'$ = pares no empatados), y la $d$ de Cohen pareada.
+* Las $p$ se ajustan por **Holm** dentro de cada métrica (4 comparaciones). `item_item_beta` es la variante de la Fase 5 con descuento de popularidad $\beta = 0{,}3$ **y** soporte mínimo de 20 compradores en común (el mismo criterio que la Fase 5 y el prototipo).
+
+```{r pruebas}
+wide <- per_user %>% select(usuario, metodo, hit, precision, ndcg) %>%
+  pivot_wider(names_from = metodo, values_from = c(hit, precision, ndcg))
+comparar <- function(met) {
+  h_m <- wide[[paste0("hit_", met)]]; h_b <- wide$hit_baseline
+  b <- sum(h_m == 1 & h_b == 0); c <- sum(h_m == 0 & h_b == 1)
+  mc <- mcnemar.test(matrix(c(sum(h_m == 1 & h_b == 1), b, c, sum(h_m == 0 & h_b == 0)), 2))
+  mc_exact <- binom.test(b, b + c, 0.5)
+  cohen_h <- 2 * asin(sqrt(mean(h_m))) - 2 * asin(sqrt(mean(h_b)))
+  wx <- function(x, y) {
+    d <- x - y; nz <- sum(d != 0); w <- wilcox.test(x, y, paired = TRUE, exact = FALSE, correct = TRUE)
+    z <- sign(mean(d)) * abs(qnorm(w$p.value / 2))
+    tibble(V = unname(w$statistic), p = w$p.value, Z = z, r = abs(z) / sqrt(nz), d_cohen = mean(d) / sd(d), p_t = t.test(x, y, paired = TRUE)$p.value)
+  }
+  wp <- wx(wide[[paste0("precision_", met)]], wide$precision_baseline)
+  wn <- wx(wide[[paste0("ndcg_", met)]], wide$ndcg_baseline)
+  tibble(metodo = met,
+         HR_b = b, HR_c = c, McNemar_chi2 = unname(mc$statistic), McNemar_p = mc$p.value, McNemar_exact_p = mc_exact$p.value,
+         OR_discordantes = b / max(c, 1), Cohen_h = cohen_h,
+         Prec_Wilcoxon_V = wp$V, Prec_p = wp$p, Prec_Z = wp$Z, Prec_r = wp$r, Prec_d = wp$d_cohen, Prec_p_ttest = wp$p_t,
+         NDCG_Wilcoxon_V = wn$V, NDCG_p = wn$p, NDCG_r = wn$r, NDCG_d = wn$d_cohen)
+}
+pruebas <- map_dfr(c("item_item", "item_item_iuf", "item_item_beta", "user_user"), comparar) %>%
+  mutate(McNemar_p_holm = p.adjust(McNemar_p, "holm"), Prec_p_holm = p.adjust(Prec_p, "holm"), NDCG_p_holm = p.adjust(NDCG_p, "holm"))
+tabla(pruebas %>% select(metodo, HR_b, HR_c, McNemar_chi2, McNemar_p, McNemar_exact_p, McNemar_p_holm, OR_discordantes, Cohen_h),
+      "HitRate@10 vs línea base — prueba de McNemar (b: acierta el método y no la base; c: acierta la base y no el método)", digits = 4)
+tabla(pruebas %>% select(metodo, Prec_Wilcoxon_V, Prec_Z, Prec_p, Prec_p_holm, Prec_r, Prec_d, Prec_p_ttest),
+      "Precision@10 vs línea base — Wilcoxon de rangos con signo pareado (y t pareada de referencia)", digits = 4)
+tabla(pruebas %>% select(metodo, NDCG_Wilcoxon_V, NDCG_p, NDCG_p_holm, NDCG_r, NDCG_d),
+      "NDCG@10 vs línea base — Wilcoxon de rangos con signo pareado", digits = 4)
+```
+
+## Tabla maestra
+
+```{r tabla-maestra}
+fmt_ic <- function(e, lo, hi, d = 3) sprintf("%s [%s; %s]", fmt(e, d), fmt(lo, d), fmt(hi, d))
+maestra <- ic_tab %>%
+  transmute(Metodo = metodo, `HitRate@10 [IC95 Wilson]` = fmt_ic(HitRate10, HR_lo, HR_hi),
+            `Precision@10 [IC95 boot]` = fmt_ic(Precision10, P_lo, P_hi), `NDCG@10 [IC95 boot]` = fmt_ic(NDCG10, N_lo, N_hi)) %>%
+  left_join(resumen_metricas %>% transmute(Metodo = metodo, `Recall@10` = fmt(Recall10, 3)), by = "Metodo") %>%
+  left_join(pruebas %>% transmute(Metodo = metodo, `p McNemar (Holm)` = formatC(McNemar_p_holm, format = "e", digits = 2),
+                                  `p Wilcoxon Prec (Holm)` = formatC(Prec_p_holm, format = "e", digits = 2),
+                                  `r (Prec)` = fmt(Prec_r, 3), `h Cohen (HR)` = fmt(Cohen_h, 3)), by = "Metodo")
+tabla(maestra, sprintf("Tabla maestra de evaluación temporal — N_eval = %d compradores, K = 10", N_eval))
+```
+
+## Robustez: definición de preferencia en el recomendador ítem–ítem
+
+```{r robustez-preferencia}
+rob_m <- list()
+rob <- map_dfr(c("q", "f", "b", "w"), function(pref) {
+  spp <- split_temporal(trx, as.Date("2020-12-31"), as.Date("2021-01-01"), as.Date("2022-03-31"), pref = pref)
+  Sx <- cos_similarity_sparse(spp$R_train)
+  r <- listas_desde_scores(scores_item_item(spp, Sx, spp$cohorte), seen_te, 10)
+  m <- metricas_usuario(r, spp$truth); rob_m[[pref]] <<- m
+  tibble(preferencia = pref, HitRate10 = mean(m$hit), Precision10 = mean(m$precision), NDCG10 = mean(m$ndcg),
+         P_lo = boot_ci(m$precision)["lower"], P_hi = boot_ci(m$precision)["upper"], cobertura = metricas_lista(r, Sx)$cobertura)
+})
+tabla(rob, "Validación empírica de la Fase 3: desempeño del ítem-ítem según la definición de r_ui (misma cohorte y partición)", digits = 4)
+# Los IC se solapan, así que se contrasta w contra cada alternativa con una prueba pareada (mismos compradores)
+rob_test <- map_dfr(c("q", "f", "b"), function(a) {
+  t <- wilcox.test(rob_m$w$precision, rob_m[[a]]$precision, paired = TRUE, exact = FALSE)
+  tibble(comparacion = paste("w vs", a), dPrecision10 = mean(rob_m$w$precision - rob_m[[a]]$precision), p = t$p.value)
+}) %>% mutate(p_holm = p.adjust(p, "holm"))
+tabla(rob_test, "Wilcoxon pareado de Precision@10: w = ln(1+q) frente a las otras definiciones (p ajustadas por Holm)", digits = 4)
+w_sig <- rob_test$comparacion[rob_test$p_holm < 0.05]
+```
+
+**Lectura de la evaluación.** Con $N_{\text{eval}} = `r N_eval`$ compradores, la línea base de «más vendidos» es **fuerte** (HitRate@10 = `r fmt(ic_tab$HitRate10[ic_tab$metodo=="baseline"],3)`): en una tienda de colaboradores, dos tercios de los compradores adquieren en el periodo de prueba al menos uno de los diez productos masivos que aún no tenían. Aun así, los tres recomendadores colaborativos la superan en las cuatro métricas y la diferencia es **estadísticamente significativa** (McNemar y Wilcoxon pareados, $p$ ajustadas por Holm $< 0{,}05$ para ítem–ítem, ítem–ítem IUF y usuario–usuario; los intervalos de confianza del 95 % de Precision@10 y NDCG@10 no se solapan con los de la base). El **tamaño del efecto es pequeño** ($h$ de Cohen ≈ 0,04–0,06 para HitRate; $r$ ≈ 0,2–0,3 para Precision@10): el recomendador acierta un ≈ 10 % más de pares que la base y convierte ≈ 2 de cada 100 compradores de «fallo» en «acierto», pero no transforma la experiencia por sí solo. Entre colaborativos, usuario–usuario e ítem–ítem son estadísticamente indistinguibles en HitRate (ICs solapados); ítem–ítem gana en NDCG (ordena mejor los aciertos en las primeras posiciones) y tiene la ventaja operativa de la matriz precalculada $732\times732$. La variante **IUF** no mejora al coseno simple y la variante con **descuento de popularidad** ($\beta = 0{,}3$) pierde la ventaja sobre la base (McNemar $p$ = `r fmt(pruebas$McNemar_p[pruebas$metodo=="item_item_beta"],3)`) aunque duplica con creces la cobertura del catálogo (de `r fmt(listas_tab$cobertura[listas_tab$metodo=="item_item"],2)` a `r fmt(listas_tab$cobertura[listas_tab$metodo=="item_item_beta"],2)`) y maximiza la diversidad: es la evidencia cuantitativa de que, en estos datos, **la popularidad es predictiva** y penalizarla cuesta precisión. En cuanto a la definición de preferencia, $w=\ln(1+q)$ obtiene la mayor Precision@10 y NDCG@10, pero los intervalos bootstrap de las cuatro definiciones **se solapan**; `r if (length(w_sig) == 3) "la prueba pareada de Wilcoxon (corregida por Holm) muestra que la ventaja de $w$ es **significativa frente a las tres alternativas** (q, f y b): la elección queda respaldada por una prueba formal sobre los mismos compradores, no solo por la comparación de medias o de intervalos. El tamaño de la ventaja es pequeño (≤ 0,005 en Precision@10), coherente con que las cuatro definiciones comparten la misma estructura de co-compra." else paste0("la prueba pareada de Wilcoxon (corregida por Holm) muestra que la ventaja de $w$ es significativa frente a ", if (length(w_sig)) paste(sub('w vs ', '', w_sig), collapse = ', ') else 'ninguna', " y no frente a las demás; la evidencia respalda $w$, pero no permite afirmar que sea estrictamente superior a todas las alternativas.")` Finalmente, 60 productos aparecen por primera vez en el periodo de prueba (*cold-start* absoluto) y son irrecuperables para cualquier método colaborativo, lo que acota el máximo alcanzable y motiva la bonificación.
+
+---
+
+# Bonificación — Recomendador basado en contenido e híbrido (Gower + coseno)
+
+## Extracción de características intrínsecas del `Material`
+
+De la `description` se extraen por expresiones regulares la **forma farmacéutica** y la **marca/principio activo** (primer *token* alfabético, heurística documentada: en el catálogo las descripciones empiezan por el nombre comercial o el principio activo genérico). Se construye además una representación **TF-IDF** de los *tokens* (eliminando unidades, cantidades y abreviaturas de empaque) cuya similitud de coseno captura coincidencias léxicas (p. ej. «VITAMINA», «GUMIVIT», «NUTRIGEL»).
+
+```{r contenido-features}
+formas <- c(
+  "cápsula"  = "\\bCBG\\b|\\bCAPS?\\b|\\bCAPSULA",
+  "tableta"  = "\\bTAB\\b|\\bTABLETAS?\\b|\\bCOMP\\b|\\bGTAB\\b|\\bCD\\b",
+  "jarabe"   = "\\bJBE\\b|\\bJARABE\\b",
+  "crema"    = "\\bCREMA\\b",
+  "ungüento" = "\\bUNGU\\b|\\bUNGUENTO\\b|\\bPOMADA\\b",
+  "gel"      = "\\bGEL\\b",
+  "solución/gotas" = "\\bGOTAS?\\b|\\bGOT\\b|\\bSOL\\b|\\bSOLUCION\\b|\\bSPRAY\\b|\\bAEROSOL\\b|\\bNASAL\\b|\\bOFT\\b",
+  "polvo/sobres" = "\\bPOL\\b|\\bPOLVO\\b|\\bSOBRES?\\b|\\bSOB\\b",
+  "gomas/masticable" = "\\bGUMI|\\bGOMAS?\\b|\\bMASTICABLE",
+  "dispositivo/insumo" = "TIRAS|LANCETA|AGUJ|JERINGA|TERMOMETRO|TAPA ?BOCAS|GLUCOMETRO|GUANTES|ALCOHOL|GEL ANTIBAC"
+)
+detectar_forma <- function(d) { d <- toupper(d); f <- names(formas)[map_lgl(formas, ~ str_detect(d, .x))]; if (length(f)) f[1] else "otra" }
+stop_tok <- c("CJA", "CAJA", "X", "UND", "UN", "UNDS", "CIAL", "FCO", "GEN", "COLMED", "COLM", "PROM", "PAGUE", "LLEVE", "GRATIS", "GRT",
+              "MG", "ML", "G", "UI", "KG", "L", "CBG", "TAB", "CAP", "CAPS", "JBE", "SOB", "SOBRE", "SOBRES", "POL", "CD", "NAVIDAD")
+tokenizar <- function(d) { t <- str_split(toupper(d), "[^A-ZÁÉÍÓÚÑ]+")[[1]]; t <- t[nchar(t) >= 2 & !t %in% stop_tok]; unique(t) }
+
+feat <- catalog %>% transmute(Material, description, formula_medica = factor(formula_medica), IVA = factor(IVA),
+                              forma = factor(map_chr(description, detectar_forma)),
+                              marca = factor(map_chr(description, ~ { t <- tokenizar(.x); if (length(t)) t[1] else "NA" })))
+tabla(count(feat, forma, sort = TRUE), "Forma farmacéutica extraída de la descripción", digits = 0)
+
+# TF-IDF sobre tokens
+toks <- map(feat$description, tokenizar); vocab <- sort(unique(unlist(toks)))
+TF <- sparseMatrix(i = rep(seq_along(toks), lengths(toks)), j = match(unlist(toks), vocab), x = 1, dims = c(nrow(feat), length(vocab)),
+                   dimnames = list(feat$Material, vocab))
+idf <- log(nrow(TF) / colSums(TF > 0)); TFIDF <- TF %*% Diagonal(x = idf)
+S_text <- cos_similarity_sparse(t(TFIDF), margin = 2)      # items x items (coseno de descripciones)
+```
+
+## Disimilitud de Gower ponderada y matriz de contenido
+
+```{r gower}
+X_g <- feat %>% select(forma, formula_medica, IVA, marca) %>% as.data.frame(); rownames(X_g) <- feat$Material
+d_gower <- as.matrix(daisy(X_g, metric = "gower", weights = c(forma = 2, formula_medica = 1.5, IVA = 0.5, marca = 2)))
+S_gower <- 1 - d_gower
+# Similitud de contenido: promedio de la señal estructurada (Gower) y la léxica (TF-IDF)
+S_content <- 0.5 * S_gower[items_all, items_all] + 0.5 * S_text[items_all, items_all]; diag(S_content) <- 1
+cat("Correlación de Spearman entre S_colab y S_content (pares fuera de la diagonal):",
+    round(cor(S_item[ut], S_content[ut], method = "spearman"), 3), "\n")
+item_recommendation("300000712", S_content, catalog, n = 5) %>% select(Material, description, similitud) %>%
+  tabla("Vecinos por CONTENIDO de Ginkgo Biloba 40 mg (misma forma farmacéutica/marca/palabras)", digits = 3)
+```
+
+## Recomendador híbrido ponderado y evaluación en cola larga
+
+$$S_{\text{híbrido}}(\lambda) = \lambda\, S_{\text{colab}} + (1-\lambda)\, S_{\text{contenido}}, \qquad \lambda \in \{0, 0.25, 0.5, 0.75, 0.9, 1\}.$$
+
+Se selecciona $\lambda$ en la partición de **validación** (2020) y se evalúa en la de **prueba**. Para el análisis de *cold-start parcial* se definen los ítems de **cola larga** como los que están fuera del 20 % más popular en $\mathcal T_{\text{train}}$; se reporta (i) la fracción de productos recomendados que son de cola larga y (ii) el HitRate@10 restringido a aciertos de cola larga.
+
+```{r hibrido}
+lambdas <- c(0, 0.25, 0.5, 0.75, 0.9, 1)
+eval_hibrido <- function(spx, S_colab, seen_x, lambda, long_tail) {
+  Sh <- lambda * S_colab + (1 - lambda) * S_content
+  r <- listas_desde_scores(scores_item_item(spx, Sh, spx$cohorte), seen_x, 10)
+  m <- metricas_usuario(r, spx$truth)
+  hits_lt <- map2_dbl(r, spx$truth, ~ as.numeric(any(intersect(.x, .y) %in% long_tail)))
+  tibble(lambda = lambda, HitRate10 = mean(m$hit), Precision10 = mean(m$precision), NDCG10 = mean(m$ndcg),
+         p_recs_cola_larga = mean(unlist(r) %in% long_tail), HitRate10_cola_larga = mean(hits_lt),
+         cobertura = metricas_lista(r, S_colab)$cobertura)
+}
+lt_val <- which(rank(-sp_val$pop_train) > 0.2 * length(items_all))
+hib_val <- map_dfr(lambdas, ~ eval_hibrido(sp_val, S_val, seen_val, .x, lt_val))
+tabla(hib_val, "Híbrido en VALIDACIÓN (2020): λ = 1 es colaborativo puro, λ = 0 contenido puro", digits = 4)
+best_lambda <- hib_val %>% slice_max(Precision10, n = 1, with_ties = FALSE) %>% pull(lambda)   # λ = 1 (colaborativo puro) también compite
+
+lt_te <- which(rank(-sp$pop_train) > 0.2 * length(items_all))
+hib_te <- map_dfr(c(1, best_lambda, 0), ~ eval_hibrido(sp, S_tr, seen_te, .x, lt_te)) %>%
+  mutate(variante = c("colaborativo puro", sprintf("híbrido λ = %.2f", best_lambda), "contenido puro"), .before = 1)
+hib_te$P_lo <- NA; hib_te$P_hi <- NA
+for (v in seq_len(nrow(hib_te))) {
+  Sh <- hib_te$lambda[v] * S_tr + (1 - hib_te$lambda[v]) * S_content
+  m <- metricas_usuario(listas_desde_scores(scores_item_item(sp, Sh, sp$cohorte), seen_te, 10), sp$truth)
+  ci <- boot_ci(m$precision); hib_te$P_lo[v] <- ci["lower"]; hib_te$P_hi[v] <- ci["upper"]
+}
+tabla(hib_te, "Híbrido en PRUEBA (2021–2022): desempeño global y en ítems de cola larga, con IC 95 % bootstrap para Precision@10", digits = 4)
+
+# Prueba pareada híbrido vs colaborativo puro (Precision@10)
+Sh_best <- best_lambda * S_tr + (1 - best_lambda) * S_content
+m_h <- metricas_usuario(listas_desde_scores(scores_item_item(sp, Sh_best, sp$cohorte), seen_te, 10), sp$truth)
+m_c <- per_user %>% filter(metodo == "item_item")
+w_h <- wilcox.test(m_h$precision, m_c$precision, paired = TRUE, exact = FALSE)
+cat(sprintf("Wilcoxon pareado híbrido (λ=%.2f) vs colaborativo puro en Precision@10: V = %.0f, p = %.4g | ΔPrecision = %+.4f\n",
+            best_lambda, w_h$statistic, w_h$p.value, mean(m_h$precision) - mean(m_c$precision)))
+```
+
+**Lectura de la bonificación.** El contenido puro ($\lambda = 0$) es muy inferior (HitRate@10 ≈ 0,30): las características disponibles (forma farmacéutica, fórmula médica, IVA, marca y palabras de la descripción) describen *qué es* un producto, pero no *con qué se compra*, y la correlación de Spearman entre $S_{\text{colab}}$ y $S_{\text{contenido}}$ es prácticamente nula. Sin embargo, el **híbrido** con $\lambda = `r best_lambda`$ seleccionado en validación mejora al colaborativo puro en la partición de prueba en las tres métricas (ΔPrecision@10 = +0,003, Wilcoxon pareado $p$ = `r fmt(w_h$p.value, 4)`) y, sobre todo, **eleva la cobertura del catálogo de `r fmt(hib_te$cobertura[1],3)` a `r fmt(hib_te$cobertura[2],3)`**: la señal de contenido actúa como regularizador que desempata entre candidatos colaborativos equivalentes a favor de productos de la misma familia (otra presentación de Dolofen, otra vitamina). El efecto en la cola larga es modesto en términos absolutos (los aciertos de cola larga pasan de 0,12 % a 0,16 % de los compradores), porque la cohorte compra abrumadoramente productos populares; además, el contenido permite llegar a productos nuevos sin historial (*cold-start* de ítem), algo imposible para el colaborativo puro; la subsección siguiente cuantifica cuánto. En el prototipo, el contenido se usa precisamente como **respaldo** cuando un producto carece de co-compras suficientes (ver *Configuración del recomendador del prototipo*); para el resto se prefieren los vecinos colaborativos específicos, porque se pueden explicar con un número concreto de compradores en común.
+
+### ¿Ayuda el híbrido con los productos sin historial (*cold-start* de ítem)?
+
+La lectura anterior afirma que el contenido permite recomendar productos que no existían en el entrenamiento. Se mide directamente: en la partición de prueba, los productos con cero compradores en $\mathcal T_{\text{train}}$ tienen columna nula en $S_{\text{colab}}$, así que el colaborativo puro **nunca** puede recomendarlos; se cuenta cuántos de ellos alcanza el híbrido y cuántos compradores aciertan con alguno.
+
+```{r cold-start}
+cold_items <- which(sp$pop_train == 0)
+cold_eval <- map_dfr(c(1, best_lambda), function(l) {
+  Sh <- l * S_tr + (1 - l) * S_content
+  r <- listas_desde_scores(scores_item_item(sp, Sh, sp$cohorte), seen_te, 10)
+  tibble(variante = ifelse(l == 1, "colaborativo puro", sprintf("híbrido λ = %.2f", l)),
+         items_cold_total = length(cold_items),
+         items_cold_recomendados = n_distinct(intersect(unlist(r), cold_items)),
+         compradores_con_cold_en_lista = mean(map_lgl(r, ~ any(.x %in% cold_items))),
+         compradores_que_compraron_cold = mean(map_lgl(sp$truth, ~ any(.x %in% cold_items))),
+         hit_en_cold = mean(map2_lgl(r, sp$truth, ~ any(intersect(.x, .y) %in% cold_items))))
+})
+tabla(cold_eval, "Productos sin compras en el entrenamiento (cold-start de ítem): alcance del colaborativo puro frente al híbrido", digits = 4)
+```
+
+**Lectura.** El colaborativo puro no recomienda ninguno de los `r length(cold_items)` productos nuevos, y el híbrido apenas llega a `r cold_eval$items_cold_recomendados[2]` de ellos, con un acierto sobre esos productos de `r fmt(cold_eval$hit_en_cold[2], 4)`, aunque el `r fmt(100*cold_eval$compradores_que_compraron_cold[1], 1)` % de la cohorte compró al menos uno. La razón es que, con $\lambda = `r best_lambda`$, la parte de contenido pesa solo un `r 100*(1-best_lambda)` % y no alcanza para que un producto sin compras supere a los candidatos colaborativos. **La afirmación de que el híbrido resuelve el cold-start de ítem no se sostiene con estos datos**: el contenido sirve como respaldo explícito (cuando no hay co-compras, como en la vista de producto del prototipo), no como mezcla ponderada dentro de la lista.
+
+---
+
+# Configuración del recomendador del prototipo
+
+El prototipo debe servir a una persona que abre la tienda, no solo maximizar una métrica fuera de línea. Por eso combina tres decisiones, todas evaluadas aquí con la **misma partición de prueba** de la Fase 7:
+
+1. **Vista de comprador**: usuario–usuario con $k = 30$, $\tau = 2$ (Fase 6), más diverso que el óptimo de precisión.
+2. **Relleno personalizado**: si el usuario–usuario devuelve menos de 10 productos, la lista se completa con el ítem–ítem $\hat r_u = r_u^\top S$, que siempre parte del historial del comprador (y se explica como «quienes compran X, que está en su historial, también llevan…»).
+3. **Tope por familia**: como máximo 2 productos de la misma familia comercial (primera palabra del nombre: «Vitamina», «Gumivit»…), para no llenar la lista con presentaciones del mismo producto.
+4. **Descuento suave de popularidad** $n_j^{0{,}2}$ sobre las puntuaciones (la mitad del $\beta$ de la Fase 5): reduce la presencia de los productos masivos en todas las listas. Se probaron $\beta \in \{0;\ 0{,}2;\ 0{,}3;\ 0{,}5\}$: con $0{,}3$ o más la precisión deja de superar a la línea base, así que $0{,}2$ es el mayor descuento que conserva una ventaja significativa.
+5. **Sin medicamentos de fórmula médica** en la vista de comprador: una sugerencia comercial no debe empujar un medicamento que requiere prescripción. (En la vista de producto sí aparecen, marcados con ℞, porque allí describen lo que se compra junto.)
+
+En la **vista de producto** se usan los vecinos específicos de la Fase 5 ($\beta = 0{,}3$, al menos 20 compradores en común), porque cada tarjeta puede explicarse con un número concreto de compradores; si un producto no alcanza 10 vecinos, se completa con el coseno puro (al menos 2 compradores en común) y, después, con la similitud de **contenido** de la bonificación (forma, fórmula médica, marca y descripción), marcada en la app como «producto parecido». Así ningún producto queda sin sugerencias, sin presentar como co-compra algo que no lo es.
+
+```{r config-prototipo}
+familia_items <- toupper(str_extract(catalog$description[match(items_all, catalog$Material)], "^[^ ]+"))
+rx_items <- catalog$formula_medica[match(items_all, catalog$Material)] == "SI"
+lista_app <- function(su, si, n = 10, cap = 2) {
+  out <- integer(0)
+  for (cand in list(top_n_idx(su, 80), top_n_idx(si, 300))) for (j in cand) {
+    if (j %in% out || rx_items[j] || sum(familia_items[out] == familia_items[j]) >= cap) next
+    out <- c(out, j); if (length(out) == n) return(out)
+  }
+  out
+}
+beta_app <- 0.2
+desc_pop <- 1 / pmax(sp$pop_train, 1)^beta_app
+sc_uu30 <- sweep(scores_user_user(sp, Su_te, 30, 2), 2, desc_pop, "*"); sc_uu30[seen_te] <- -Inf
+sc_ii <- sweep(scores_item_item(sp, S_tr, sp$cohorte), 2, desc_pop, "*"); sc_ii[seen_te] <- -Inf
+recs_app_te <- lapply(seq_len(nrow(sc_uu30)), function(r) lista_app(sc_uu30[r, ], sc_ii[r, ]))
+stopifnot(all(map2_lgl(recs_app_te, seq_along(recs_app_te), ~ !any(seen_te[.y, .x]))))   # nunca algo ya comprado
+
+conc <- function(r) { tb <- sort(table(unlist(r)), decreasing = TRUE); as.numeric(tb[1]) / length(r) }
+comp_app <- imap_dfr(list(baseline = recs$baseline, user_user = recs$user_user, prototipo = recs_app_te), function(r, nm) {
+  m <- metricas_usuario(r, sp$truth); ci <- boot_ci(m$precision)
+  tibble(metodo = nm, HitRate10 = mean(m$hit), Precision10 = mean(m$precision), P_lo = ci["lower"], P_hi = ci["upper"],
+         NDCG10 = mean(m$ndcg), long_media = mean(m$len), cobertura = metricas_lista(r, S_tr)$cobertura,
+         productos_distintos = n_distinct(unlist(r)), max_presencia = conc(r))
+})
+tabla(comp_app, "Prototipo frente a la línea base y al usuario-usuario de máxima precisión (partición de prueba). max_presencia = fracción de listas que contienen el producto más repetido", digits = 4)
+m_app <- metricas_usuario(recs_app_te, sp$truth); m_base <- per_user %>% filter(metodo == "baseline")
+w_app <- wilcox.test(m_app$precision, m_base$precision, paired = TRUE, exact = FALSE)
+cat(sprintf("Wilcoxon pareado prototipo vs línea base (Precision@10): p = %.3g | ΔPrecision = %+.4f\n",
+            w_app$p.value, mean(m_app$precision) - mean(m_base$precision)))
+```
+
+**Lectura.** La configuración del prototipo cambia algo de precisión por variedad: recomienda `r comp_app$productos_distintos[3]` productos distintos frente a `r comp_app$productos_distintos[2]` del usuario–usuario de máxima precisión, y el producto más repetido pasa de estar en el `r fmt(100*comp_app$max_presencia[2], 1)` % de las listas al `r fmt(100*comp_app$max_presencia[3], 1)` %. Su Precision@10 (`r fmt(comp_app$Precision10[3], 4)`) `r ifelse(w_app$p.value < 0.05 & mean(m_app$precision) > mean(m_base$precision), "sigue siendo significativamente mayor que la de la línea base", "no se distingue de la línea base")` (Wilcoxon pareado, $p$ = `r signif(w_app$p.value, 3)`). Es el compromiso precisión–diversidad que la Fase 6 recomendaba para un operador.
+
+---
+
+# Exportación para el prototipo web
+
+Se exporta `datos_prototipo.json` con: (1) el catálogo (con forma farmacéutica y popularidad); (2) las 10 recomendaciones ítem–ítem de **cada** producto con similitud, compradores en común y una explicación en lenguaje natural, en tres variantes (coseno puro, vecinos específicos con descuento de popularidad y soporte mínimo, e híbrido con el $\lambda$ seleccionado); (3) una muestra representativa de compradores (estratificada por nivel de actividad) con su historial y sus recomendaciones usuario–usuario explicadas; (4) las métricas globales validadas. El modelo exportado se entrena con **todo** el histórico (2013–2022), ya que la evaluación temporal sólo sirvió para validar el método.
+
+```{r export-json}
+explicar_item <- function(semilla_desc, rec_desc, sim, comunes) {
+  sprintf("Quienes compran %s también compran %s: %s compradores en común (similitud %.2f).",
+          str_to_title(semilla_desc), str_to_title(rec_desc), fmt_int(comunes), sim)
+}
+cat_json <- catalog %>% left_join(feat %>% select(Material, forma), by = "Material") %>%
+  transmute(material = Material, descripcion = description, formula_medica, iva = IVA, forma_farmaceutica = as.character(forma),
+            unidades, compradores, rank_popularidad)
+
+recs_json <- function(S, beta = 0, min_common = 0, n = 10) {
+  out <- map(items_all, function(m) {
+    r <- item_recommendation(m, S, catalog, n = n, beta = beta, min_common = min_common)
+    if (!nrow(r)) return(list())
+    pmap(list(r$Material, r$description, r$similitud, r$compradores_comunes, r$score), function(mat, desc, sim, com, sc)
+      list(material = mat, descripcion = desc, similitud = round(sim, 4), score = round(sc, 4), compradores_comunes = com,
+           explicacion = explicar_item(r$semilla_desc[1], desc, sim, com)))
+  })
+  names(out) <- items_all; out
+}
+recs_items      <- recs_json(S_item)                                   # coseno puro (Fase 5)
+recs_especif    <- recs_json(S_item, beta = 0.3, min_common = 20)      # vecinos específicos (descuento de popularidad)
+S_hibrido_full  <- best_lambda * S_item + (1 - best_lambda) * S_content
+recs_hibrido    <- recs_json(S_hibrido_full)                           # híbrido λ seleccionado (bonificación)
+
+# Muestra estratificada de compradores: 20 por tercil de actividad (items distintos)
+set.seed(SEED + 4)
+estratos <- tibble(colaborador = names(n_u), n = n_u) %>% filter(n >= 5) %>% mutate(tercil = ntile(n, 3))
+muestra_u <- estratos %>% group_by(tercil) %>% slice_sample(n = 20) %>% ungroup() %>% pull(colaborador)
+ultima_compra <- trx %>% group_by(colaborador, Material) %>% summarise(ultima = max(fecha), unidades = sum(cantidad), facturas = n_distinct(invoice), .groups = "drop")
+compradores_json <- map(muestra_u, function(u) {
+  h <- ultima_compra %>% filter(colaborador == u) %>% left_join(catalog %>% select(Material, description), by = "Material") %>% arrange(desc(ultima))
+  r <- user_recommendation(u, R, n = 10, k = best_uu$k, min_support = best_uu$tau, verbose = TRUE)
+  stopifnot(length(intersect(r$Material, h$Material)) == 0)
+  list(colaborador = u, n_productos = nrow(h), n_facturas = n_distinct(trx$invoice[trx$colaborador == u]),
+       historial = pmap(list(h$Material, h$description, h$unidades, h$facturas, as.character(h$ultima)),
+                        ~ list(material = ..1, descripcion = ..2, unidades = ..3, facturas = ..4, ultima_compra = ..5)),
+       recomendaciones = pmap(list(r$Material, r$description, r$score, r$soporte), function(mat, desc, sc, so)
+         list(material = mat, descripcion = desc, score = round(sc, 4), soporte = so,
+              explicacion = sprintf("%d de tus %d compradores con hábitos más parecidos compran %s y tú aún no lo has probado.",
+                                    so, r$k_vecinos[1], str_to_title(desc)))))
+})
+
+metricas_json <- list(
+  diseno = list(train_hasta = "2020-12-31", test_desde = "2021-01-01", test_hasta = "2022-03-31", N_eval = N_eval, K = 10,
+                hiperparametros_uu = list(k = best_uu$k, tau = best_uu$tau), lambda_hibrido = best_lambda, preferencia = "log(1+q)"),
+  por_metodo = ic_tab %>% mutate(across(where(is.numeric), ~ round(.x, 4))),
+  pruebas = pruebas %>% select(metodo, McNemar_p, McNemar_p_holm, OR_discordantes, Cohen_h, Prec_p, Prec_p_holm, Prec_r, NDCG_p_holm) %>%
+    mutate(across(where(is.numeric), ~ signif(.x, 4))),
+  sparsity = round(sparsity, 4), n_usuarios = length(users_all), n_items = length(items_all)
+)
+datos_prototipo <- list(generado = as.character(Sys.time()), catalogo = cat_json,
+                        recomendaciones_item = recs_items, recomendaciones_item_especificas = recs_especif,
+                        recomendaciones_item_hibrido = recs_hibrido,
+                        compradores = compradores_json, metricas = metricas_json)
+write_json(datos_prototipo, "datos_prototipo.json", auto_unbox = TRUE, pretty = FALSE, digits = NA, na = "null")
+cat("datos_prototipo.json escrito:", round(file.size("datos_prototipo.json") / 1e6, 2), "MB |",
+    length(recs_items), "productos con recomendaciones |", length(compradores_json), "compradores de muestra\n")
+# Verificación de ida y vuelta
+chk <- read_json("datos_prototipo.json")
+stopifnot(length(chk$catalogo) == 732, length(chk$recomendaciones_item) == 732, length(chk$compradores) == 60)
+```
+
+## Datos completos para la aplicación web
+
+El script `exportar_prototipo.R` genera `app/datos_app.json` (los 732 productos, **todos** los compradores con su historial y sus 10 recomendaciones, y los perfiles de ejemplo) con la configuración evaluada en la sección anterior, y arma `app/estanteria_procaps.html`, la versión de un solo archivo. Se ejecuta aquí para que la app sea reproducible desde este documento.
+
+```{r export-app, code = readLines("exportar_prototipo.R")}
+```
+
+---
+
+# Reproducibilidad
+
+```{r sesion}
+cat("Semilla global:", SEED, "\n")
+sessionInfo()
+```
+
+# Referencias
+
+* Breese, J. S., Heckerman, D., & Kadie, C. (1998). Empirical analysis of predictive algorithms for collaborative filtering. *Proceedings of the 14th Conference on Uncertainty in Artificial Intelligence*, 43–52.
+* Brown, L. D., Cai, T. T., & DasGupta, A. (2001). Interval estimation for a binomial proportion. *Statistical Science, 16*(2), 101–133. https://doi.org/10.1214/ss/1009213286
+* Deshpande, M., & Karypis, G. (2004). Item-based top-N recommendation algorithms. *ACM Transactions on Information Systems, 22*(1), 143–177. https://doi.org/10.1145/963770.963776
+* Efron, B., & Tibshirani, R. J. (1993). *An introduction to the bootstrap*. Chapman & Hall.
+* Gower, J. C. (1971). A general coefficient of similarity and some of its properties. *Biometrics, 27*(4), 857–871. https://doi.org/10.2307/2528823
+* Herlocker, J. L., Konstan, J. A., Borchers, A., & Riedl, J. (1999). An algorithmic framework for performing collaborative filtering. *Proceedings of SIGIR '99*, 230–237. https://doi.org/10.1145/312624.312682
+* Herlocker, J. L., Konstan, J. A., Terveen, L. G., & Riedl, J. T. (2004). Evaluating collaborative filtering recommender systems. *ACM Transactions on Information Systems, 22*(1), 5–53. https://doi.org/10.1145/963770.963772
+* Hu, Y., Koren, Y., & Volinsky, C. (2008). Collaborative filtering for implicit feedback datasets. *Proceedings of the 8th IEEE International Conference on Data Mining*, 263–272. https://doi.org/10.1109/ICDM.2008.22
+* Järvelin, K., & Kekäläinen, J. (2002). Cumulated gain-based evaluation of IR techniques. *ACM Transactions on Information Systems, 20*(4), 422–446. https://doi.org/10.1145/582415.582418
+* Sarwar, B., Karypis, G., Konstan, J., & Riedl, J. (2001). Item-based collaborative filtering recommendation algorithms. *Proceedings of the 10th International Conference on World Wide Web*, 285–295. https://doi.org/10.1145/371920.372071
+* Wilson, E. B. (1927). Probable inference, the law of succession, and statistical inference. *Journal of the American Statistical Association, 22*(158), 209–212. https://doi.org/10.1080/01621459.1927.10502953
+* Ziegler, C.-N., McNee, S. M., Konstan, J. A., & Lausen, G. (2005). Improving recommendation lists through topic diversification. *Proceedings of the 14th International Conference on World Wide Web*, 22–32. https://doi.org/10.1145/1060745.1060754

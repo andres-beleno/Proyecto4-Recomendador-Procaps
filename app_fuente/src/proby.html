@@ -1,0 +1,22 @@
+
+<!-- ===== Proby: asistente virtual de orientación ===== -->
+<button class="p-launch" id="pLaunch" aria-label="Abrir el chat con Proby, asistente de orientación" aria-controls="proby" aria-expanded="false">
+  <img id="pLaunchImg" alt=""><span class="p-badge" id="pBadge" aria-hidden="true">0</span>
+</button>
+<div class="p-tip" id="pTip" role="status">¡Hola! Soy <b>Proby</b>. ¿Te ayudo a encontrar un producto?</div>
+<section class="proby" id="proby" role="dialog" aria-modal="false" aria-labelledby="pTitle" aria-hidden="true">
+  <header class="p-head">
+    <img id="pHeadImg" alt="">
+    <div class="t"><b id="pTitle">Proby</b><small><i></i>Asistente de orientación<span class="p-long"> · Tienda de colaboradores Procaps</span></small></div>
+    <button class="p-cart" id="pCartBtn" aria-label="Ver mi pedido" title="Mi pedido"><svg viewBox="0 0 20 20"><path d="M3 4h2l2 9h8l2-7H6"/><circle cx="8" cy="16.5" r="1.3"/><circle cx="14.5" cy="16.5" r="1.3"/></svg><em id="pCartN">0</em></button>
+    <button id="pReset" aria-label="Empezar de nuevo" title="Empezar de nuevo"><svg viewBox="0 0 20 20"><path d="M4 10a6 6 0 1 0 2-4.5M4 3v3.5h3.5"/></svg></button>
+    <button id="pClose" aria-label="Cerrar el chat" title="Cerrar"><svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></svg></button>
+  </header>
+  <div class="p-log" id="pLog" aria-live="polite"></div>
+  <form class="p-input" id="pForm" autocomplete="off">
+    <label for="pIn" style="position:absolute;left:-9999px">Escribe tu mensaje para Proby</label>
+    <input id="pIn" type="text" maxlength="300" placeholder="Escribe un producto o lo que necesitas…" enterkeyhint="send">
+    <button type="submit" aria-label="Enviar"><svg viewBox="0 0 20 20"><path d="M2 17.5l16-7.5L2 2.5l2.2 6.3L12 10l-7.8 1.2z"/></svg></button>
+  </form>
+  <div class="p-legal">Proby orienta, no reemplaza al médico ni al químico farmacéutico. En una emergencia llama al 123.</div>
+</section>

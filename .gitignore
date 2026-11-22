@@ -1,0 +1,5 @@
+data/bookcrossing/
+*.RData
+.Rhistory
+.Rproj.user/
+Proyecto4_Procaps_Recomendador_files/
