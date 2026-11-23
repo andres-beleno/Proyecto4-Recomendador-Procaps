@@ -19,7 +19,8 @@ Sistema de recomendación con *feedback* implícito (496.375 líneas de compra, 
 | `imagenes/` | Las 732 imágenes de producto usadas por la app, su fuente (`fuentes_imagenes.csv`) y el generador de ilustraciones. |
 | `proby/` | Prompt de sistema del asistente Proby e imágenes de la mascota. |
 | `app_fuente/` | Fuentes de la interfaz (CSS/JS de la tienda, Proby y el rediseño) y `build.py`, que arma `app/index.html`. |
-| `informe/` | Informe escrito (máx. 8 páginas). |
+| `informe/` | Informe técnico en Word, formato APA 7, con la bitácora de uso de IA (Apéndice A); el PDF anterior y el enunciado. |
+| `presentaciones/` | `Procaps_resultados.pptx` (resultados del proyecto) y `Procaps_presentacion_marca.pptx` (rebranding y plataforma), con transiciones Morph; fuentes Fraunces e Inter; en `recursos/`, el logo reveal y los scripts que generan los renders 3D y las diapositivas. |
 
 ## Cómo reproducir
 

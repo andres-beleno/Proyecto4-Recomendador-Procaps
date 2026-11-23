@@ -1,0 +1,119 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>html,body{margin:0;background:transparent}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"./node_modules/three/build/three.module.js","three/addons/":"./node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+const P = new URLSearchParams(location.search);
+const scene = P.get('s'), W = +(P.get('w') || 1600), H = +(P.get('h') || 1000), BG = P.get('bg');
+const r = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+r.setPixelRatio(1); r.setSize(W, H);
+r.toneMapping = THREE.ACESFilmicToneMapping; r.toneMappingExposure = 1.0;
+r.outputColorSpace = THREE.SRGBColorSpace;
+r.shadowMap.enabled = true; r.shadowMap.type = THREE.VSMShadowMap;
+document.body.appendChild(r.domElement);
+const S = new THREE.Scene();
+if (BG) S.background = new THREE.Color('#' + BG);
+const pm = new THREE.PMREMGenerator(r);
+S.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+S.environmentIntensity = 0.9;
+
+const cam = new THREE.PerspectiveCamera(22, W / H, 0.1, 200);
+cam.position.set(0, 1.2, 14); cam.lookAt(0, 0, 0);
+
+// luces de estudio: caja de luz grande arriba-izquierda + relleno
+const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(-4, 9, 6); key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048); key.shadow.radius = 18; key.shadow.blurSamples = 24;
+Object.assign(key.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 0.5, far: 40 });
+S.add(key);
+const rim = new THREE.DirectionalLight(0xffffff, 1.2); rim.position.set(5, 3, -6); S.add(rim);
+S.add(new THREE.AmbientLight(0xffffff, 0.15));
+
+const floorY = -1.4;
+function shadowFloor(op = 0.22, y = floorY) {
+  const m = new THREE.Mesh(new THREE.CircleGeometry(7, 96), new THREE.ShadowMaterial({ opacity: op }));
+  m.rotation.x = -Math.PI / 2; m.position.y = y; m.receiveShadow = true; S.add(m); return m;
+}
+const COB = '#06184A', RED = '#C8442A', CREAM = '#F7F3EC';
+const pearl = () => new THREE.MeshPhysicalMaterial({ color: '#F4F1EA', roughness: 0.42, metalness: 0, clearcoat: 0.35, clearcoatRoughness: 0.4, sheen: 0.6, sheenColor: new THREE.Color('#ffffff'), sheenRoughness: 0.5, iridescence: 0.15, iridescenceIOR: 1.3 });
+const gloss = c => new THREE.MeshPhysicalMaterial({ color: c, roughness: 0.18, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.06 });
+const satin = c => new THREE.MeshPhysicalMaterial({ color: c, roughness: 0.38, metalness: 0, clearcoat: 0.5, clearcoatRoughness: 0.3 });
+
+// media cápsula: cilindro + semiesfera, abierta del lado del corte
+function half(mat, len = 1.25, rad = 0.62, dir = 1) {
+  const g = new THREE.Group();
+  const cyl = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad, len, 96, 1, true), mat);
+  cyl.rotation.z = Math.PI / 2; cyl.position.x = dir * len / 2;
+  const cap = new THREE.Mesh(new THREE.SphereGeometry(rad, 96, 64, 0, Math.PI * 2, 0, Math.PI / 2), mat);
+  cap.rotation.z = -dir * Math.PI / 2; cap.position.x = dir * len;
+  const inner = new THREE.Mesh(new THREE.CircleGeometry(rad * 0.985, 64), new THREE.MeshStandardMaterial({ color: '#d8d2c6', roughness: 0.9, side: THREE.DoubleSide }));
+  inner.rotation.y = Math.PI / 2;
+  [cyl, cap].forEach(m => { m.castShadow = true; m.material.side = THREE.DoubleSide; });
+  g.add(cyl, cap); g.userData.inner = inner;
+  return g;
+}
+function capsule({ open = 0, tilt = -0.32 } = {}) {
+  const g = new THREE.Group();
+  const L = half(pearl(), 1.3, 0.62, -1), R = half(gloss(COB), 1.3, 0.635, 1);
+  if (open) {
+    L.position.set(-0.35 * open, 0.25 * open, 0); L.rotation.z = 0.42 * open;
+    R.position.set(0.35 * open, 0.25 * open, 0); R.rotation.z = -0.42 * open;
+  }
+  g.add(L, R); g.rotation.z = tilt; g.rotation.y = -0.35; return g;
+}
+function sphere(mat, rad = 1) { const m = new THREE.Mesh(new THREE.SphereGeometry(rad, 128, 96), mat); m.castShadow = true; return m; }
+
+if (scene === 'capsula') {
+  const c = capsule(); c.position.y = 0.1; S.add(c); shadowFloor(0.13);
+} else if (scene === 'capsula_dark') {
+  const c = capsule(); S.add(c); key.intensity = 1.4; rim.intensity = 3.2; rim.position.set(3, 4, -5);
+  const rim2 = new THREE.DirectionalLight(0x9db4ff, 1.6); rim2.position.set(-6, 2, -4); S.add(rim2);
+} else if (scene === 'capsula_abierta') {
+  const c = capsule({ open: 1, tilt: 0 }); c.rotation.y = -0.25; c.position.y = 0.6; S.add(c);
+  const gm = new THREE.MeshPhysicalMaterial({ color: '#FBF8F2', roughness: 0.55, sheen: 0.5 });
+  const pts = [[-.15,-.25,.1],[.12,-.5,-.1],[-.05,-.8,.15],[.2,-1.05,0],[-.25,-1.2,-.12],[.05,-1.32,.2],[.3,-1.33,-.2],[-.4,-1.33,.05],[.45,-1.33,.18]];
+  pts.forEach(([x, y, z]) => { const s = sphere(gm, 0.085); s.position.set(x, y + 0.6 - 0.6, z); s.position.y = y + 0.05; S.add(s); });
+  shadowFloor(0.2);
+} else if (scene.startsWith('esfera_')) {
+  const c = { crema: '#EFE8DB', cobalto: COB, bermellon: RED }[scene.slice(7)];
+  const mat = scene === 'esfera_crema' ? pearl() : scene === 'esfera_cobalto' ? gloss(c) : satin(c);
+  if (scene === 'esfera_crema') mat.color = new THREE.Color(c);
+  const s = sphere(mat, 1); s.position.y = -0.4; S.add(s); shadowFloor(0.16);
+  cam.fov = 18; cam.updateProjectionMatrix();
+} else if (scene === 'softgels') {
+  const amber = new THREE.MeshPhysicalMaterial({ color: '#E09A2B', roughness: 0.05, transmission: 0.75, thickness: 0.8, ior: 1.45, clearcoat: 1, attenuationColor: new THREE.Color('#B5621A'), attenuationDistance: 0.9 });
+  const geo = new THREE.CapsuleGeometry(0.42, 0.9, 24, 64);
+  for (let i = 0; i < 14; i++) {
+    const m = new THREE.Mesh(geo, amber); m.castShadow = true;
+    m.rotation.z = Math.PI / 2; m.rotation.y = 0.5;
+    m.position.set(3.2 - i * 1.05, -0.98, 2.2 - i * 1.6); S.add(m);
+  }
+  cam.position.set(4.2, 1.6, 9); cam.lookAt(-1, -1, -3); shadowFloor(0.16);
+} else if (scene === 'dispersion') {
+  const mats = [pearl(), gloss(COB)];
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 420; i++) {
+    const s = sphere(mats[rnd() < 0.3 ? 1 : 0], 0.11);
+    let x = (rnd() - 0.5) * 22, z = -rnd() * 26 + 4;
+    if (z > 0 && x > -2.5 && x < 4) { x = -2 + Math.round((x + 2) / 0.36) * 0.36; z = Math.round(z / 0.36) * 0.36; }
+    s.position.set(x, floorY + 0.11, z); S.add(s);
+  }
+  cam.position.set(0, 1.4, 10); cam.lookAt(0, -1.2, -4); shadowFloor(0.28);
+} else if (scene === 'matriz') {
+  const on = gloss(COB), off = new THREE.MeshPhysicalMaterial({ color: '#E9E3D6', roughness: 0.6, transparent: true, opacity: 0.55 });
+  let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const R = 22, C = 40, sp = 0.36;
+  for (let i = 0; i < R; i++) for (let j = 0; j < C; j++) {
+    const hit = rnd() < 0.05 + 0.10 * Math.exp(-j / 6);
+    const s = sphere(hit ? on : off, hit ? 0.12 : 0.07);
+    s.position.set((j - C / 2) * sp, floorY + 0.12, (i - R / 2) * sp); S.add(s);
+  }
+  cam.position.set(0, 6.5, 9); cam.lookAt(0, -1.2, -0.5); cam.fov = 30; cam.updateProjectionMatrix(); shadowFloor(0.18);
+}
+r.render(S, cam);
+window.DONE = true;
+</script></body></html>
