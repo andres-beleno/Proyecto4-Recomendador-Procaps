@@ -5,6 +5,10 @@ Equipo: Andrés Felipe Beleño Mejía, Mauricio Serrano y Carlos Cadena.
 
 Sistema de recomendación con *feedback* implícito (496.375 líneas de compra, 5.888 compradores, 732 productos), evaluado con una partición temporal e inferencia estadística, y un prototipo web («Tienda de colaboradores» con el asistente **Proby**).
 
+> **En breve:** recomendador de productos con datos reales de compra (496.375 líneas, 5.888 compradores, 732 productos). Los modelos colaborativos superan a la línea base de «más vendidos» con significancia estadística, y un prototipo web con el asistente Proby lo pone en manos del usuario.
+>
+> **Tecnología:** R · tidyverse · Matrix · R Markdown · filtrado colaborativo usuario–usuario e ítem–ítem · pruebas de McNemar y Wilcoxon con corrección de Holm · HTML/JavaScript
+
 ## Contenido
 
 | Ruta | Qué es |
