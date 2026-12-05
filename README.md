@@ -3,7 +3,7 @@
 **Estadística Industrial 2026-II · Universidad del Magdalena**
 Equipo: Andrés Felipe Beleño Mejía, Mauricio Serrano y Carlos Cadena.
 
-**[▶ Ver el prototipo en línea](https://andres-beleno.github.io/proyecto4-recomendador-procaps/)** · [Informe compilado](https://andres-beleno.github.io/proyecto4-recomendador-procaps/Proyecto4_Procaps_Recomendador.html)
+**[▶ Ver el prototipo en línea](https://andres-beleno.github.io/Proyecto4-Recomendador-Procaps/)** · [Informe compilado](https://andres-beleno.github.io/Proyecto4-Recomendador-Procaps/Proyecto4_Procaps_Recomendador.html)
 
 Sistema de recomendación con *feedback* implícito (496.375 líneas de compra, 5.888 compradores, 732 productos), evaluado con una partición temporal e inferencia estadística, y un prototipo web («Tienda de colaboradores» con el asistente **Proby**).
 
